@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from hashlib import sha256
 
 from .types import (
     ApiKeyAuthorization,
@@ -75,7 +76,7 @@ def _parse_bearer_authorization(raw_authorization: str, token: str) -> BearerAut
     return BearerAuthorization(
         kind="bearer",
         raw_authorization=f"Bearer {normalized_token}",
-        token_preview=_mask_value(normalized_token),
+        token_preview=sha256(normalized_token.encode()).hexdigest()[:8],
         username=None,
     )
 

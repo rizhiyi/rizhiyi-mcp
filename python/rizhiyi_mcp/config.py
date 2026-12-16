@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from pathlib import Path
 import re
+from pathlib import Path
 from tempfile import gettempdir
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -98,6 +99,10 @@ class RuntimeConfig(BaseSettings):
 
     # ----- OAuth2 Bearer 认证（默认关闭） -----
     oauth_enable: bool = False
+    mcp_public_base_url: str | None = None
+    oauth_authorization_servers: list[str] = Field(default_factory=list)
+    oauth_scopes_supported: list[str] = Field(default_factory=lambda: ["openid"])
+
     oauth_issuer: str | None = None
     oauth_client_id: str | None = None
     oauth_client_secret: str | None = None
@@ -105,10 +110,33 @@ class RuntimeConfig(BaseSettings):
     oauth_token_endpoint: str | None = None
     oauth_token_exchange_audience: str = "logease"
     oauth_skip_exchange: bool = False
-    oauth_jwt_refresh_ahead_seconds: int = 60
+    oauth_jwt_refresh_ahead_seconds: int = Field(default=60, ge=0)
     # 日志易 JWT 登录端点配置（不同实例可能不同，默认按 OpenAPI 中的 token/verify 推断）
     logease_login_endpoint: str = "/api/v3/login/token/verify/"
     logease_login_token_field: str = "token"
+
+    @field_validator("oauth_authorization_servers", "mcp_public_base_url", "oauth_issuer")
+    @classmethod
+    def validate_public_urls(cls, value):
+        for url in value if isinstance(value, list) else [value]:
+            if not url:
+                if isinstance(value, list):
+                    raise ValueError("Empty authorization server URL")
+                continue
+            parts = urlsplit(url)
+            if (parts.scheme not in {"http", "https"} or not parts.hostname or parts.username is not None
+                    or parts.query or parts.fragment or not re.fullmatch(r'[!-~]+', url)
+                    or '"' in url or chr(92) in url):
+                raise ValueError("Expected a public HTTP(S) URL without credentials, query or fragment")
+            _ = parts.port
+        return value
+
+    @field_validator("oauth_scopes_supported")
+    @classmethod
+    def validate_scopes(cls, scopes: list[str]) -> list[str]:
+        if any(not re.fullmatch(r'[!#-\[\]-~]+', scope) for scope in scopes):
+            raise ValueError("Invalid OAuth scope")
+        return scopes
 
     @field_validator("mcp_http_base_path", mode="before")
     @classmethod

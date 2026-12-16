@@ -369,7 +369,7 @@ rizhiyi-mcp-python
 
 #### HTTP 鉴权
 
-所有请求必须带 `Authorization` 头，支持两种写法：
+默认支持以下两种 `Authorization` 请求头。
 
 ```
 Authorization: apikey <your-api-key>
@@ -378,20 +378,40 @@ Authorization: Basic <base64(username:password)>
 
 **推荐：把身份写进 `Authorization` 头，支持中文 username**
 
-`用户名:密钥` 放在 apikey 后面，或编码进 Basic base64，网关会自动拆分出 username：
+`用户名:密钥` 放在 apikey 后面，或编码进 Basic base64，其中只有 apikey 会额外传递 username 查询参数。
 
 ```
 # apikey 写法：<用户名>:<密钥>，冒号前的部分会被当作 username 提取
 Authorization: apikey 张三:my-secret-key
 Authorization: apikey 运维_小王:AKIAIOSFODNN7EXAMPLE
 
-# Basic 写法：base64(用户名:密码) 解码后自动取用户名
+# Basic 写法：base64(用户名:密码) 直接向上游发送 Basic 凭据
 Authorization: Basic 5byg5LiJOm15LXNlY3JldC1rZXk=
 ```
 
 > 由于 HTTP 请求头原生不支持非 ASCII 字符直接写入，MCP 服务器会先提取 username，再以 query 参数 `?username=` 拼到上游请求 URL 上，不会把中文塞进真正发送的 header。
 >
-> 网关只做格式校验；真正的用户名/密码/密钥是否有效，由日志易上游 API 判断。同一个 HTTP session 内不允许切换身份。
+> 对 apikey 和 Basic，网关只做格式校验；真正的用户名/密码/密钥是否有效，由日志易上游 API 判断。同一个 HTTP session 内不允许切换身份。
+
+#### 外部 OAuth 与 MCP 发现（可选）
+
+在 `python/.env` 配置外部授权服务器。客户端向该服务器取得 access token，然后使用 `Authorization: Bearer <access_token>` 请求 MCP。网关负责校验令牌、执行 RFC 8693 交换并登录日志易。按现场配置提供 `OAUTH_CLIENT_ID` 和 `OAUTH_CLIENT_SECRET`，密钥只保存在服务端。
+
+```dotenv
+OAUTH_ENABLE=true
+OAUTH_ISSUER=https://id.example.com
+MCP_PUBLIC_BASE_URL=https://gateway.example.com/proxy
+OAUTH_SCOPES_SUPPORTED=["openid"]
+LOGEASE_TLS_REJECT_UNAUTHORIZED=true
+```
+
+- 公网地址包含代理前缀，不含 `/mcp`。代理应将示例中的 `/proxy/mcp/...` 和 `/proxy/.well-known/...` 去掉 `/proxy` 后转发。直连可省略公网地址，网关按请求地址生成链接。生产环境须使用 HTTPS 并启用证书校验，内置 OAuth 开发服务仅供本地测试。
+- 未认证请求 `/mcp/log-tools` 时，401 的 `WWW-Authenticate` 指向 `/.well-known/oauth-protected-resource/mcp/log-tools`，其中 `resource` 对应该工具的完整公网地址。根路径 `/.well-known/oauth-protected-resource` 和 `/mcp/.well-known/oauth-protected-resource` 发布网关级元数据。
+- 授权服务器默认取 issuer，可用 `OAUTH_AUTHORIZATION_SERVERS=["https://auth.example.com"]` 覆盖发布地址。仅配置 introspect 和 token 端点时也需提供该列表才能开启发现。可在 `/healthz` 检查 `oauth_discovery_enabled`。
+- 日志易 JWT 默认提前 60 秒刷新，可按时钟偏差和上游延迟调整 `OAUTH_JWT_REFRESH_AHEAD_SECONDS`。刷新失败时网关重走登录链路。原始令牌有 exp 时，缓存期间不会实时感知提前撤销。没有 exp 时每次请求重新校验。
+- 收到 401 后重新授权，使用新令牌发起 initialize 并丢弃旧 session ID。同一会话更换令牌会返回 `SESSION_AUTH_MISMATCH`。遇到 502 时检查认证中心和日志易登录端点的连通性。
+
+本地联调使用 Codex CLI 0.170.0 和 Ory Hydra v26.2.0。Hydra 设置 `OIDC_DYNAMIC_CLIENT_REGISTRATION_ENABLED=true`，并通过 `WEBFINGER_OIDC_DISCOVERY_CLIENT_REGISTRATION_URL` 在发现文档发布公开的 `/oauth2/register` 地址。网关通过回环地址访问 Hydra 的 `/admin/oauth2/introspect`，并设置 `OAUTH_SKIP_EXCHANGE=true`。Codex 通过 401 发现、动态注册和 S256 PKCE 完成授权，随后列出 14 个工具并调用 `data_overview`。本地日志易替身在搜索接口验证了 JWT 签名。生产日志易与 RFC 8693 交换需另行验证。
 
 ***
 

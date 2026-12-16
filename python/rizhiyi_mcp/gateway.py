@@ -18,15 +18,16 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
-from dataclasses import dataclass
 import json
 import logging
 import time
+from collections.abc import Awaitable, Callable, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from dataclasses import dataclass
+from hashlib import sha256
 from typing import Any
 
-from fastapi import FastAPI, status
+from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import Message, Receive, Scope, Send
@@ -37,7 +38,6 @@ from .jwt_session import LogEaseJWTSession, LogEaseLoginError
 from .oauth_client import OAuthClient, OAuthClientError
 from .rate_limiting import FixedWindowRateLimiter
 from .server_registry import server_registry
-from .usage_log import UsageLogConfig, UsageLogger
 from .servers import (
     RizhiyiFastMCPServer,
     ServiceRuntimeState,
@@ -45,6 +45,7 @@ from .servers import (
     push_request_runtime_context,
 )
 from .types import BearerAuthorization
+from .usage_log import UsageLogConfig, UsageLogger
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -161,6 +162,9 @@ class AuthenticatedMountedServerApp:
         headers = Headers(scope=normalized_scope)
         session_id = headers.get("mcp-session-id")
         authorization = headers.get("authorization")
+        if method in {"POST", "GET"} and not authorization:
+            await _http_error(401, "MISSING_AUTHORIZATION", "缺少 Authorization 请求头。")(scope, receive, send)
+            return
         raw_body = b""
         parsed_body: dict[str, Any] | None = None
 
@@ -205,22 +209,25 @@ class AuthenticatedMountedServerApp:
                 return
             receive = _build_replay_receive(raw_body)
 
+        jwt_session = None
         if method in {"POST", "GET"}:
-            if not authorization:
-                await _http_error(
-                    status.HTTP_401_UNAUTHORIZED,
-                    "MISSING_AUTHORIZATION",
-                    "缺少 Authorization 请求头。",
-                )(scope, receive, send)
-                return
-
+            assert authorization is not None
             try:
                 auth_context = build_auth_context_from_authorization(authorization)
             except ValueError as exc:
                 await _http_error(
-                    status.HTTP_400_BAD_REQUEST,
+                    401 if self.runtime_config.oauth_enable and authorization.strip().lower().split(" ")[0] == "bearer" else 400,
                     "INVALID_AUTHORIZATION",
                     str(exc),
+                )(scope, receive, send)
+                return
+
+            bound_authorization = self.service_state.session_auth.get(session_id or "")
+            if bound_authorization and bound_authorization != sha256(authorization.encode()).hexdigest():
+                await _http_error(
+                    status.HTTP_400_BAD_REQUEST,
+                    "SESSION_AUTH_MISMATCH",
+                    "同一个 session 不允许切换 Authorization。",
                 )(scope, receive, send)
                 return
 
@@ -237,7 +244,6 @@ class AuthenticatedMountedServerApp:
 
             # Bearer 分支：检查 OAuth 开关、获取/创建 JWT session、回填日志易 JWT 到 headers
             parsed_auth = auth_context.authorization
-            oauth_error: OAuthClientError | LogEaseLoginError | None = None
             if isinstance(parsed_auth, BearerAuthorization):
                 if not self.runtime_config.oauth_enable:
                     await _http_error(
@@ -253,42 +259,28 @@ class AuthenticatedMountedServerApp:
                         "OAuth 已启用但配置无效（缺少 issuer 或 introspect/token 端点），请检查 OAUTH_ISSUER 等配置。",
                     )(scope, receive, send)
                     return
-                scheme, _, token = parsed_auth.raw_authorization.partition(" ")
-                raw_bearer = token.strip()
-                if session_id:
-                    jwt_session = self.service_state.session_jwt_sessions.get(session_id)
-                    if jwt_session is None:
-                        jwt_session = LogEaseJWTSession(
-                            raw_bearer_token=raw_bearer,
-                            runtime_config=self.runtime_config,
-                            oauth_client=self._oauth_client,
-                        )
-                        self.service_state.session_jwt_sessions[session_id] = jwt_session
-                    try:
-                        logease_headers = await jwt_session.get_logease_auth_headers()
-                    except OAuthClientError as exc:
-                        oauth_error = exc
-                    except LogEaseLoginError as exc:
-                        oauth_error = exc
-                    else:
-                        # 就地修改 auth_context，而不是 dataclass_replace 创建新对象
-                        new_username = auth_context.username or jwt_session.username
-                        auth_context.headers.clear()
-                        auth_context.headers.update(logease_headers)
-                        auth_context.username = new_username
-                # else: 没有 session_id（通常是 initialize 请求），保持 headers 空，后续请求再处理
-
-            if oauth_error is not None:
-                http_status, suggestion = _map_oauth_error(oauth_error)
-                error_details = _safe_error_details(getattr(oauth_error, "details", None))
-                await _http_error(
-                    http_status,
-                    oauth_error.code,
-                    str(oauth_error),
-                    suggestion=suggestion,
-                    details=error_details,
-                )(scope, receive, send)
-                return
+                if session_id and not bound_authorization:
+                    await _http_error(404, "SESSION_NOT_FOUND", "请重新初始化 MCP session。")(scope, receive, send)
+                    return
+                jwt_session = self.service_state.session_jwt_sessions.get(session_id or "")
+                if jwt_session is None:
+                    jwt_session = LogEaseJWTSession(
+                        raw_bearer_token=parsed_auth.raw_authorization.partition(" ")[2],
+                        runtime_config=self.runtime_config,
+                        oauth_client=self._oauth_client,
+                    )
+                try:
+                    logease_headers = await jwt_session.get_logease_auth_headers()
+                except (OAuthClientError, LogEaseLoginError) as exc:
+                    http_status, suggestion = _map_oauth_error(exc)
+                    logging.getLogger(__name__).warning(
+                        "auth_mode=bearer route=%s error_code=%s upstream_status=%s retryable=%s",
+                        self.route_name, exc.code, exc.status, exc.retryable,
+                    )
+                    await _http_error(http_status, exc.code, suggestion)(scope, receive, send)
+                    return
+                auth_context.headers.update(logease_headers)
+                auth_context.username = jwt_session.username
 
             if method == "GET" and not session_id:
                 await _http_error(
@@ -314,14 +306,6 @@ class AuthenticatedMountedServerApp:
                 )(scope, receive, send)
                 return
 
-            bound_authorization = self.service_state.session_auth.get(session_id or "")
-            if bound_authorization and bound_authorization != authorization:
-                await _http_error(
-                    status.HTTP_400_BAD_REQUEST,
-                    "SESSION_AUTH_MISMATCH",
-                    "同一个 session 不允许切换 Authorization。",
-                )(scope, receive, send)
-                return
         else:
             auth_context = (
                 build_auth_context_from_authorization(authorization)
@@ -381,27 +365,15 @@ class AuthenticatedMountedServerApp:
                 if status_code < 400 and response_session_id and method in {"POST", "GET"} and authorization:
                     is_new_session = response_session_id not in self.service_state.session_auth
                     server_context.request_meta.session_id = response_session_id
-                    self.service_state.session_auth[response_session_id] = authorization
+                    self.service_state.session_auth[response_session_id] = sha256(authorization.encode()).hexdigest()
                     # 【关键】把当前 auth_context 对象引用缓存到 session 级缓存。
                     # 这样后续请求带相同 session_id 时，可以从缓存中取出同一引用，
                     # 后续"就地修改"这个 auth_context，MCP SDK restore 回来的旧快照指向
                     # 同一个对象，tool 侧就能看到最新的 headers/username。
                     if response_session_id not in self.service_state.session_auth_contexts:
                         self.service_state.session_auth_contexts[response_session_id] = auth_context
-                    # Bearer：提前为该 session 创建 lazy JWTSession，后续请求可直接复用
-                    if (
-                        isinstance(auth_context.authorization, BearerAuthorization)
-                        and response_session_id not in self.service_state.session_jwt_sessions
-                        and self._oauth_client is not None
-                    ):
-                        _, _, tok = auth_context.authorization.raw_authorization.partition(" ")
-                        raw_token = tok.strip()
-                        if raw_token:
-                            self.service_state.session_jwt_sessions[response_session_id] = LogEaseJWTSession(
-                                raw_bearer_token=raw_token,
-                                runtime_config=self.runtime_config,
-                                oauth_client=self._oauth_client,
-                            )
+                    if jwt_session is not None:
+                        self.service_state.session_jwt_sessions[response_session_id] = jwt_session
                     self.service_state.touch_session(response_session_id)
                     if parsed_body and parsed_body.get("method") == "initialize":
                         params = parsed_body.get("params")
@@ -536,15 +508,30 @@ def create_http_app(runtime_config: RuntimeConfig | None = None) -> FastAPI:
         mounted_servers=mounted_servers,
     )
 
+    servers = settings.oauth_authorization_servers or ([settings.oauth_issuer] if settings.oauth_issuer else [])
+    discovery = settings.oauth_enable and bool(servers)
+    base = settings.mcp_http_base_path
+    well_known = "/.well-known/oauth-protected-resource"
+
+    def public_base(request: Request) -> str:
+        return (settings.mcp_public_base_url or str(request.base_url)).rstrip("/")
+
+    if discovery:
+        @app.get(well_known)
+        @app.get(base + well_known)
+        @app.get(well_known + base + "/{route}")
+        async def metadata(request: Request, route: str | None = None):
+            if route is not None and route not in mounted_servers:
+                return _http_error(404, "SERVER_NOT_FOUND", "未知 MCP Server 路径。")
+            return {
+                "resource": public_base(request) + base + (f"/{route}" if route else ""),
+                "authorization_servers": servers,
+                "scopes_supported": settings.oauth_scopes_supported,
+                "bearer_methods_supported": ["header"],
+            }
+
     @app.get("/healthz")
     async def healthz() -> dict[str, object]:
-        oauth_issuer = getattr(settings, "oauth_issuer", None)
-        issuer_preview: str | None = None
-        if isinstance(oauth_issuer, str) and oauth_issuer:
-            if len(oauth_issuer) <= 20:
-                issuer_preview = f"{oauth_issuer[:20]}***" if len(oauth_issuer) > 16 else oauth_issuer
-            else:
-                issuer_preview = f"{oauth_issuer[:20]}***"
         return {
             "ok": True,
             "http_base_path": settings.mcp_http_base_path,
@@ -552,7 +539,8 @@ def create_http_app(runtime_config: RuntimeConfig | None = None) -> FastAPI:
             "session_count": sum(len(item.state.session_auth) for item in mounted_servers.values()),
             "transport_mode": "official_python_mcp_sdk",
             "oauth_enabled": bool(getattr(settings, "oauth_enable", False)),
-            "oauth_issuer_preview": issuer_preview,
+            "oauth_issuer_configured": bool(settings.oauth_issuer),
+            "oauth_discovery_enabled": discovery,
             "rate_limiting": {
                 "enabled": rate_limiter.enabled,
                 "global_per_minute": settings.mcp_rate_limit_global_per_minute,
@@ -570,6 +558,14 @@ def create_http_app(runtime_config: RuntimeConfig | None = None) -> FastAPI:
     @app.middleware("http")
     async def handle_not_found(request, call_next):
         response = await call_next(request)
+        if discovery and response.status_code == 401:
+            path = request.url.path.removeprefix(request.scope.get("root_path", "")).rstrip("/")
+            if path.startswith(base + "/") and path[len(base) + 1:] in mounted_servers:
+                url = public_base(request) + well_known + path
+                challenge = f'Bearer resource_metadata="{url}"'
+                if settings.oauth_scopes_supported:
+                    challenge += f', scope="{" ".join(settings.oauth_scopes_supported)}"'
+                response.headers["WWW-Authenticate"] = challenge
         if response.status_code != status.HTTP_404_NOT_FOUND:
             return response
         if not request.url.path.startswith(settings.mcp_http_base_path):
@@ -666,42 +662,17 @@ def _map_oauth_error(error: OAuthClientError | LogEaseLoginError) -> tuple[int, 
     if code == "OAUTH_DISCOVER_FAILED":
         s = status.HTTP_502_BAD_GATEWAY if retryable else status.HTTP_500_INTERNAL_SERVER_ERROR
         return s, "OAuth 认证中心 metadata 拉取失败，请核对 OAUTH_ISSUER 与网络连通性。"
+    if code == "OAUTH_TOKEN_EXPIRED":
+        return 401, "OAuth access_token 已过期，请重新授权并新建 MCP session。"
     if code == "OAUTH_INTROSPECT_FAILED":
-        if err_status == 401 or not retryable:
-            return status.HTTP_401_UNAUTHORIZED, "OAuth access_token 无效或已过期，请让客户端重新登录后重试。"
+        if err_status == 401:
+            return status.HTTP_401_UNAUTHORIZED, "OAuth access_token 无效或已过期，请重新授权并新建 MCP session。"
         return status.HTTP_502_BAD_GATEWAY, "OAuth introspect 端点不可用，请联系认证中心管理员。"
     if code == "OAUTH_TOKEN_EXCHANGE_FAILED":
         s = status.HTTP_502_BAD_GATEWAY if retryable else status.HTTP_400_BAD_REQUEST
         return s, "OAuth token exchange 失败，请检查 audience（OAUTH_TOKEN_EXCHANGE_AUDIENCE）与认证中心是否支持 RFC 8693；若不支持可设置 OAUTH_SKIP_EXCHANGE=true 降级。"
     fallback = status.HTTP_502_BAD_GATEWAY if retryable else status.HTTP_400_BAD_REQUEST
     return fallback, "OAuth 链路失败，请查看 details 字段并检查配置。"
-
-
-def _safe_error_details(details: Any) -> Any | None:
-    """把 details 转成 JSON 可序列化（并对敏感的 token 字段脱敏），避免泄露到客户端响应。"""
-    if details is None:
-        return None
-    if isinstance(details, (str, int, float, bool)):
-        return details
-    if isinstance(details, (list, tuple)):
-        return [_safe_error_details(x) for x in details][:50]
-    if isinstance(details, dict):
-        scrubbed: dict[str, Any] = {}
-        for k, v in details.items():
-            key = str(k).lower()
-            if any(sensitive in key for sensitive in ("token", "secret", "password", "authorization", "credential")):
-                if isinstance(v, str) and len(v) > 6:
-                    scrubbed[k] = f"{v[:4]}***{v[-2:]}"
-                else:
-                    scrubbed[k] = "***"
-            else:
-                scrubbed[k] = _safe_error_details(v)
-        return scrubbed
-    # 其它类型：字符串化截断
-    text = str(details)
-    if len(text) > 1000:
-        return text[:1000] + "...(truncated)"
-    return text
 
 
 def _parse_accept_header(accept_header: str) -> set[str]:
@@ -776,4 +747,4 @@ def _validate_resource_read_request(parsed_body: dict[str, Any] | None) -> dict[
 
 
 def _is_supported_resource_uri(resource_uri: str) -> bool:
-    return resource_uri.startswith("logease://shared-result/") or resource_uri.startswith("rizhiyi://server/")
+    return resource_uri.startswith(("logease://shared-result/", "rizhiyi://server/"))

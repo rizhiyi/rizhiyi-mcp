@@ -14,7 +14,6 @@ import httpx
 
 from .config import RuntimeConfig
 
-
 # RFC 8693 / OAuth Token Type URIs
 TOKEN_TYPE_ACCESS = "urn:ietf:params:oauth:token-type:access_token"
 TOKEN_TYPE_REFRESH = "urn:ietf:params:oauth:token-type:refresh_token"
@@ -231,12 +230,16 @@ class OAuthClient:
                 retryable=False,
                 details={"body": _truncate(resp.text)},
             )
-        active = bool(data.get("active", False))
+        active = data.get("active") is True
+        exp = data.get("exp")
+        if exp is not None and type(exp) is not int:
+            active = False
+            exp = None
         return OAuthIntrospectResult(
             active=active,
             sub=data.get("sub"),
             username=_pick_username(data),
-            exp=data.get("exp"),
+            exp=exp,
             scope=data.get("scope"),
             client_id=data.get("client_id"),
             aud=_pick_aud(data),

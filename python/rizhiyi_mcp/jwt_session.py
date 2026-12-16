@@ -25,7 +25,6 @@ from .oauth_client import (
     OAuthClient,
     OAuthClientError,
     OAuthIntrospectResult,
-    OAuthTokenResult,
 )
 
 
@@ -72,7 +71,6 @@ class LogEaseJWTSession:
 
         # 状态
         self._introspect_result: OAuthIntrospectResult | None = None
-        self._exchange_token: str | None = None
         self._logease_jwt: LogEaseJWT | None = None
 
     # ------------------------------------------------------------------
@@ -80,7 +78,13 @@ class LogEaseJWTSession:
     # ------------------------------------------------------------------
     async def get_logease_auth_headers(self) -> dict[str, str]:
         """获取调用日志易 API 所需的请求头（含 Authorization: Bearer <JWT>）。"""
+        if self._introspect_result and self._introspect_result.exp is None:
+            await self._validate_bearer()
+        self._check_expiry()
         jwt = await self._ensure_valid_jwt()
+        self._check_expiry()
+        if jwt.expires_at <= time.time():
+            raise LogEaseLoginError("日志易返回的 JWT 已过期。")
         return {"Authorization": f"{jwt.token_type} {jwt.access_token}"}
 
     @property
@@ -140,8 +144,12 @@ class LogEaseJWTSession:
     # ------------------------------------------------------------------
     # full chain: introspect -> exchange -> logease login
     # ------------------------------------------------------------------
-    async def _run_full_chain(self) -> LogEaseJWT:
-        # 1. introspect
+    def _check_expiry(self) -> None:
+        intro = self._introspect_result
+        if intro and intro.exp is not None and intro.exp <= time.time():
+            raise OAuthClientError("Bearer expired", code="OAUTH_TOKEN_EXPIRED", status=401)
+
+    async def _validate_bearer(self) -> None:
         intro = await self._oauth.introspect(self._raw)
         if not intro.active:
             raise OAuthClientError(
@@ -153,21 +161,14 @@ class LogEaseJWTSession:
             )
         self._introspect_result = intro
 
-        # 2. token exchange（除非 skip）
-        exchange: OAuthTokenResult
-        try:
-            exchange = await self._oauth.token_exchange(
-                self._raw,
-                audience=self._cfg.oauth_token_exchange_audience or None,
-            )
-        except OAuthClientError:
-            raise
-        self._exchange_token = exchange.access_token
+        self._check_expiry()
 
-        # 3. logease login：用 exchange token 换日志易 JWT
-        login_token = exchange.access_token
-        jwt = await self._call_logease_login(login_token)
-        return jwt
+    async def _run_full_chain(self) -> LogEaseJWT:
+        await self._validate_bearer()
+        exchange = await self._oauth.token_exchange(
+            self._raw, audience=self._cfg.oauth_token_exchange_audience or None,
+        )
+        return await self._call_logease_login(exchange.access_token)
 
     # ------------------------------------------------------------------
     # logease login + refresh
@@ -175,7 +176,7 @@ class LogEaseJWTSession:
     async def _call_logease_login(self, exchange_token: str) -> LogEaseJWT:
         cfg = self._cfg
         endpoint_cfg = (cfg.logease_login_endpoint or "").strip()
-        if endpoint_cfg.startswith("http://") or endpoint_cfg.startswith("https://"):
+        if endpoint_cfg.startswith(("http://", "https://")):
             # 绝对 URL（开发环境下 mock OAuth server 的端点）
             url = endpoint_cfg
         else:
@@ -253,16 +254,7 @@ class LogEaseJWTSession:
                     details=data,
                 )
         expires_in = _to_int_or_none(data.get("expires_in"))
-        exp_from_jwt = _extract_exp_from_jwt(access)
-        if expires_in is None and exp_from_jwt is not None:
-            expires_at = exp_from_jwt
-        elif expires_in is not None:
-            expires_at = int(time.time()) + int(expires_in)
-        elif exp_from_jwt is not None:
-            expires_at = exp_from_jwt
-        else:
-            # 默认 30 分钟
-            expires_at = int(time.time()) + 1800
+        expires_at = _jwt_deadline(access, expires_in)
 
         token_type = str(data.get("token_type") or "Bearer")
         refresh = data.get("refresh_token")
@@ -279,7 +271,7 @@ class LogEaseJWTSession:
         cfg = self._cfg
         # 开发环境常把 logease_login_endpoint 指向 mock server，但 refresh 接口通常和 login 在同一 host
         endpoint_cfg = (cfg.logease_login_endpoint or "").strip()
-        if endpoint_cfg.startswith("http://") or endpoint_cfg.startswith("https://"):
+        if endpoint_cfg.startswith(("http://", "https://")):
             # 假设 refresh 在同一 origin 下的 /api/v3/login/token/refresh/
             from urllib.parse import urlparse, urlunparse
             parsed = urlparse(endpoint_cfg)
@@ -295,7 +287,7 @@ class LogEaseJWTSession:
         override = getattr(cfg, "logease_login_refresh_endpoint", None)
         if isinstance(override, str) and override.strip():
             endpoint = override.strip()
-            if endpoint.startswith("http://") or endpoint.startswith("https://"):
+            if endpoint.startswith(("http://", "https://")):
                 url = endpoint
             else:
                 base = cfg.logease_base_url.rstrip("/")
@@ -352,13 +344,7 @@ class LogEaseJWTSession:
                 details=data,
             )
         expires_in = _to_int_or_none(data.get("expires_in"))
-        exp_jwt = _extract_exp_from_jwt(access)
-        if expires_in is not None:
-            expires_at = int(time.time()) + expires_in
-        elif exp_jwt is not None:
-            expires_at = exp_jwt
-        else:
-            expires_at = int(time.time()) + 1800
+        expires_at = _jwt_deadline(access, expires_in)
         refresh = data.get("refresh_token")
         return LogEaseJWT(
             access_token=access,
@@ -406,6 +392,14 @@ def _to_int_or_none(value: Any) -> int | None:
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def _jwt_deadline(access: str, expires_in: int | None) -> int:
+    exp = _extract_exp_from_jwt(access)
+    if expires_in is None:
+        return exp if exp is not None else int(time.time()) + 1800
+    deadline = int(time.time()) + expires_in
+    return min(deadline, exp) if exp is not None else deadline
 
 
 def _extract_exp_from_jwt(access_token: str) -> int | None:

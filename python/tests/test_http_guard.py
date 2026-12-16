@@ -72,6 +72,8 @@ class CollectStaleSessionsTestCase(unittest.IsolatedAsyncioTestCase):
 
         state = ServiceRuntimeState(route_name="log-tools")
         state.session_auth["old"] = "apikey demo-user:demo-secret"
+        state.session_jwt_sessions["old"] = object()
+        state.session_auth_contexts["old"] = object()
         state.touch_session("old", now=100.0)
         state.session_auth["fresh"] = "apikey demo-user:demo-secret"
         state.touch_session("fresh", now=996.0)
@@ -85,6 +87,8 @@ class CollectStaleSessionsTestCase(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(evicted, ["old"])
         self.assertNotIn("old", state.session_auth)
+        self.assertNotIn("old", state.session_jwt_sessions)
+        self.assertNotIn("old", state.session_auth_contexts)
         self.assertIn("fresh", state.session_auth)
         self.assertEqual(closed, ["old"])
 
