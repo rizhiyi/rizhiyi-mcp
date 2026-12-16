@@ -106,7 +106,8 @@ class GatewayTestCase(HttpGatewayTestCase):
             json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
         )
         self.assertEqual(tools_response.status_code, 200)
-        tool_names = {tool["name"] for tool in tools_response.json()["result"]["tools"]}
+        tools = tools_response.json()["result"]["tools"]
+        tool_names = {tool["name"] for tool in tools}
         self.assertTrue(
             {
                 "log_search_sheet",
@@ -116,6 +117,12 @@ class GatewayTestCase(HttpGatewayTestCase):
             }
             <= tool_names
         )
+        # tools/list 必须下发 MCP ToolAnnotations，且只读统计工具不得被标成写操作。
+        tools_by_name = {tool["name"]: tool for tool in tools}
+        data_overview_annotations = tools_by_name["data_overview"]["annotations"]
+        self.assertTrue(data_overview_annotations["readOnlyHint"])
+        self.assertFalse(data_overview_annotations["destructiveHint"])
+        self.assertTrue(data_overview_annotations["openWorldHint"])
         self.assertNotIn("describe_server", tool_names)
         self.assertNotIn("echo_payload", tool_names)
 

@@ -18,7 +18,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.exceptions import McpError
 from mcp.types import Resource as MCPResource
 from mcp.types import ResourceTemplate as MCPResourceTemplate
-from mcp.types import TextContent, Tool as MCPTool
+from mcp.types import TextContent, Tool as MCPTool, ToolAnnotations as MCPToolAnnotations
 
 from .auth import describe_authorization
 from .config import RuntimeConfig
@@ -38,6 +38,7 @@ from .spl_guardrails import (
     guardrail_config_from_runtime,
     merge_assessments,
 )
+from .tool_annotations import derive_tool_annotations
 from .types import ResourceDefinition, ServerContext, SharedResultSummary, ToolCallResult, ToolDefinition
 from .usage_log import UsageLogger, UsageLogStatus, create_usage_log_entry
 
@@ -307,6 +308,7 @@ class RizhiyiFastMCPServer(FastMCP[None]):
                 name=tool.name,
                 description=tool.description,
                 inputSchema=tool.input_schema,
+                annotations=MCPToolAnnotations(**derive_tool_annotations(tool.name)),
             )
             for tool in self._custom_tool_definitions()
         ]
@@ -386,7 +388,7 @@ class RizhiyiFastMCPServer(FastMCP[None]):
             payload = {
                 "error_code": "SPL_EXECUTION_TIMEOUT",
                 "message": f"工具执行超过时长上限 {timeout_text} 秒。",
-                "suggestion": "请缩小 time_range、收紧查询条件或拆分查询后重试。",
+                "suggestion": "请缩小 time_range（绝对时间用 yyyy-MM-dd:HH:mm:ss，日期与时间用冒号分隔）、收紧查询条件或拆分查询后重试。",
                 "retryable": True,
                 "details": {
                     "timeout_seconds": timeout_seconds,

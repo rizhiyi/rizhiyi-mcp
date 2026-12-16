@@ -4,6 +4,12 @@
 
 ### Changed
 
+- 工具注解修正并与 Python 端对齐：
+  - `data_overview` 补回只读：`data_` 前缀被移出只读集合后，该工具落入默认分支被标成 `readOnlyHint: false`，客户端会对最基础的概览查询要求确认。
+  - 写入工具按「破坏性 / 增量」拆分：`delete_*` / `remove_*` / `replace_*` / `update_*` 标 `destructiveHint: true` 且幂等；`create_*` / `add_*` / `clone_*` 改为 `destructiveHint: false`、`idempotentHint: false`（按 MCP 规范属 additive updates），不再对新建类操作弹破坏性确认。
+  - 纯本地只读工具（`list_parserrule_references`、`get_alert_category_reference`、`select_module`、`select_api_from_module`）`openWorldHint` 改为 `false`。
+  - Python HTTP 实现此前完全不下发 annotations：新增 `python/rizhiyi_mcp/tool_annotations.py`，与 TS 共用同一套分类规则，并在 `tools/list` 中返回。
+  - `npm run test:tool-annotations` 增加默认分支回归护栏（`allTools` 中仅 `testrun_alert` 允许落入默认分支）并覆盖 manage-server 的 3 个工具；Python 新增 `tests/test_tool_annotations.py` 与网关 `tools/list` 注解断言。
 - `data_overview` 移除 `metric_field`、`percentiles` 两个入参：它们从未真正生效，概览工具只回答「这个时间窗内有多少数据」，数值字段的分布与百分位请改用统计分析类工具。
 
 ### Fixed
