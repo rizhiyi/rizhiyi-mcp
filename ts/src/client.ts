@@ -86,7 +86,7 @@ export class LogEaseClient {
                 status: 504,
                 error: baseMessage,
                 error_code: 'UPSTREAM_TIMEOUT',
-                suggestion: '请求上游超时。请先缩小 time_range 或 limit；如果最小请求也超时，请检查网络或服务负载。',
+                suggestion: '请求上游超时。请先缩小 time_range（绝对时间用 yyyy-MM-dd:HH:mm:ss，日期与时间用冒号分隔）或 limit；如果最小请求也超时，请检查网络或服务负载。',
                 retryable: true,
                 details: error.response?.data,
                 message: `请求失败: ${baseMessage}`

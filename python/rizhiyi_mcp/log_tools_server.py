@@ -87,7 +87,7 @@ class LogToolsServer(RizhiyiFastMCPServer):
                 return self._build_tool_error(
                     "MISSING_REQUIRED_PARAM",
                     "缺少必填参数 time_range。",
-                    "请传入 time_range，例如 now-15m,now。",
+                    "请传入 time_range（开始,结束）。相对如 now-15m,now；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 2026-12-11:00:00:00,2026-12-11:07:00:00。",
                 )
             result = await self._execute_log_search_sheet(safe_arguments)
             return self._format_result(name, result, safe_arguments)
@@ -95,7 +95,9 @@ class LogToolsServer(RizhiyiFastMCPServer):
         if name == "data_overview":
             if not self._require_non_empty_str(safe_arguments, "time_range"):
                 return self._build_tool_error(
-                    "MISSING_REQUIRED_PARAM", "缺少必填参数 time_range。", "请传入 time_range，例如 now-15m,now。"
+                    "MISSING_REQUIRED_PARAM",
+                    "缺少必填参数 time_range。",
+                    "请传入 time_range（开始,结束）。相对如 now-15m,now；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 2026-12-11:00:00:00,2026-12-11:07:00:00。",
                 )
             result = await self._business_service.execute_data_overview(
                 query=self._coerce_str(safe_arguments.get("query"), default="*"),
@@ -108,7 +110,7 @@ class LogToolsServer(RizhiyiFastMCPServer):
                 return self._build_tool_error(
                     "MISSING_REQUIRED_PARAM",
                     "缺少必填参数 time_range。",
-                    "请传入 time_range，例如 now-15m,now。",
+                    "请传入 time_range（开始,结束）。相对如 now-15m,now；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 2026-12-11:00:00:00,2026-12-11:07:00:00。",
                 )
             result = await self._execute_list_fields(safe_arguments)
             return self._format_result(name, result, safe_arguments)
@@ -140,7 +142,7 @@ class LogToolsServer(RizhiyiFastMCPServer):
                 return self._build_tool_error(
                     "MISSING_REQUIRED_PARAM",
                     "缺少必填参数 time_range。",
-                    "请传入 time_range，例如 now-15m,now。",
+                    "请传入 time_range（开始,结束）。相对如 now-15m,now；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 2026-12-11:00:00:00,2026-12-11:07:00:00。",
                 )
             result = await self._business_service.execute_log_reduce_pattern(
                 query=self._coerce_str(safe_arguments.get("query"), default="*"),
@@ -201,7 +203,7 @@ class LogToolsServer(RizhiyiFastMCPServer):
                 return self._build_tool_error(
                     "MISSING_REQUIRED_PARAM",
                     "缺少必填参数 time_range 或 resource_uri。",
-                    "请传入 time_range，例如 now-15m,now，或传入包含时间序列数据的 resource_uri。",
+                    "请传入 time_range（开始,结束），或传入包含时间序列数据的 resource_uri。相对如 now-15m,now；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。",
                 )
             result = await self._business_service.execute_trend_summary(
                 query=self._coerce_str(safe_arguments.get("query"), default="*"),
@@ -226,7 +228,7 @@ class LogToolsServer(RizhiyiFastMCPServer):
                 return self._build_tool_error(
                     "MISSING_REQUIRED_PARAM",
                     "缺少必填参数 time_range 或 resource_uri。",
-                    "请传入 time_range，例如 now-15m,now，或传入包含时间序列数据的 resource_uri。",
+                    "请传入 time_range（开始,结束），或传入包含时间序列数据的 resource_uri。相对如 now-15m,now；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。",
                 )
             result = await self._business_service.execute_anomaly_points(
                 query=self._coerce_str(safe_arguments.get("query"), default="*"),
@@ -291,7 +293,7 @@ class LogToolsServer(RizhiyiFastMCPServer):
                 return self._build_tool_error(
                     "MISSING_REQUIRED_PARAM",
                     "缺少必填参数 time_range。",
-                    "请传入 time_range，例如 now-15m,now。",
+                    "请传入 time_range（开始,结束）。相对如 now-15m,now；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 2026-12-11:00:00:00,2026-12-11:07:00:00。",
                 )
             result = await self._business_service.execute_correlation_analysis(
                 query=self._coerce_str(safe_arguments.get("query"), default="*"),
@@ -356,7 +358,7 @@ class LogToolsServer(RizhiyiFastMCPServer):
                 return self._build_tool_error(
                     "MISSING_REQUIRED_PARAM",
                     "缺少必填参数 time_range 或 resource_uri。",
-                    "请传入 time_range，例如 now-24h,now，或传入包含时间序列数据的 resource_uri。",
+                    "请传入 time_range（开始,结束），或传入包含时间序列数据的 resource_uri。相对如 now-24h,now；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。",
                 )
             result = await self._business_service.execute_trend_forecast(
                 query=self._coerce_str(safe_arguments.get("query"), default="*"),
@@ -391,7 +393,7 @@ class LogToolsServer(RizhiyiFastMCPServer):
                 return self._build_tool_error(
                     "MISSING_REQUIRED_PARAM",
                     "缺少必填参数 time_range 或 resource_uri。",
-                    "请传入 time_range，例如 now-24h,now，或传入包含时间序列数据的 resource_uri。",
+                    "请传入 time_range（开始,结束），或传入包含时间序列数据的 resource_uri。相对如 now-24h,now；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。",
                 )
             result = await self._business_service.execute_anomaly_alert(
                 query=self._coerce_str(safe_arguments.get("query"), default="*"),

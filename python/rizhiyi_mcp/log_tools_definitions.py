@@ -98,7 +98,7 @@ BASIC_LOG_TOOLS: list[ToolDefinition] = [
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": '搜索查询语句，默认 "*"。', "default": "*"},
-                "time_range": {"type": "string", "description": '时间范围，例如 "now-1h,now"。', "default": "now-15m,now"},
+                "time_range": {"type": "string", "description": '时间范围 "开始,结束"。相对如 "now-15m,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"。', "default": "now-15m,now"},
             },
         },
     ),
@@ -119,7 +119,7 @@ BASIC_LOG_TOOLS: list[ToolDefinition] = [
                 },
                 "time_range": {
                     "type": "string",
-                    "description": '时间范围，例如 "now-1h,now"。',
+                    "description": '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"。',
                     "default": "now-15m,now",
                 },
                 "page": {
@@ -175,7 +175,7 @@ BASIC_LOG_TOOLS: list[ToolDefinition] = [
                 },
                 "time_range": {
                     "type": "string",
-                    "description": '时间范围，例如 "now-1h,now"。',
+                    "description": '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"。',
                     "default": "now-15m,now",
                 },
                 "pattern_options": {
@@ -273,7 +273,7 @@ BASIC_LOG_TOOLS: list[ToolDefinition] = [
                 },
                 "time_range": {
                     "type": "string",
-                    "description": '时间范围，例如 "now-1h,now"。',
+                    "description": '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"。',
                     "default": "now-15m,now",
                 },
             },
@@ -296,7 +296,7 @@ BASIC_LOG_TOOLS: list[ToolDefinition] = [
                 },
                 "time_range": {
                     "type": "string",
-                    "description": '时间范围，例如 "now-1h,now"。',
+                    "description": '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"。',
                     "default": "now-15m,now",
                 },
                 "limit": {
@@ -326,7 +326,7 @@ BASIC_LOG_TOOLS: list[ToolDefinition] = [
                 },
                 "time_range": {
                     "type": "string",
-                    "description": '时间范围。syntax_only 可省略；data_only/full 建议显式传入，例如 "now-15m,now"。',
+                    "description": '时间范围 "开始,结束"。syntax_only 可省略；data_only/full 建议显式传入。相对如 "now-15m,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     "default": "now-15m,now",
                 },
                 "expected_fields": {
@@ -376,7 +376,7 @@ STATISTICAL_ANALYSIS_TOOLS: list[ToolDefinition] = [
                 "query": {"type": "string", "description": '搜索查询语句，默认 "*"。', "default": "*"},
                 "time_range": {
                     "type": "string",
-                    "description": '时间范围，例如 "now-1h,now"。',
+                    "description": '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"。',
                     "default": "now-15m,now",
                 },
                 "bucket": {
@@ -411,7 +411,7 @@ STATISTICAL_ANALYSIS_TOOLS: list[ToolDefinition] = [
                 "query": {"type": "string", "description": '搜索查询语句，默认 "*"。', "default": "*"},
                 "time_range": {
                     "type": "string",
-                    "description": '时间范围，例如 "now-1h,now"。',
+                    "description": '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"。',
                     "default": "now-15m,now",
                 },
                 "bucket": {
@@ -481,12 +481,12 @@ INTELLIGENT_ANALYSIS_TOOLS: list[ToolDefinition] = [
                 },
                 "time_range_a": {
                     "type": "string",
-                    "description": '第一时间段，例如 "now-2h,now-1h"。',
+                    "description": '第一时间段 "开始,结束"。相对如 "now-2h,now-1h"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     "default": "now-2h,now-1h",
                 },
                 "time_range_b": {
                     "type": "string",
-                    "description": '第二时间段，例如 "now-1h,now"。',
+                    "description": '第二时间段 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     "default": "now-1h,now",
                 },
                 "bucket": {
@@ -523,7 +523,7 @@ INTELLIGENT_ANALYSIS_TOOLS: list[ToolDefinition] = [
                 "query": {"type": "string", "description": '搜索查询语句，默认 "*"。', "default": "*"},
                 "time_range": {
                     "type": "string",
-                    "description": '时间范围，例如 "now-1h,now"。',
+                    "description": '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"。',
                     "default": "now-15m,now",
                 },
                 "fields": {
@@ -586,12 +586,12 @@ INTELLIGENT_ANALYSIS_TOOLS: list[ToolDefinition] = [
                 "query": {"type": "string", "description": '搜索查询语句，默认 "*"。', "default": "*"},
                 "anomaly_window": {
                     "type": "string",
-                    "description": '异常窗口时间范围，例如 "now-30m,now"。',
+                    "description": '异常窗口时间范围 "开始,结束"。相对如 "now-30m,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     "default": "now-30m,now",
                 },
                 "baseline_window": {
                     "type": "string",
-                    "description": '基线窗口时间范围，例如 "now-90m,now-60m"。',
+                    "description": '基线窗口时间范围 "开始,结束"。相对如 "now-90m,now-60m"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     "default": "now-90m,now-60m",
                 },
                 "candidate_fields": {
@@ -665,7 +665,7 @@ PREDICTIVE_ANALYSIS_TOOLS: list[ToolDefinition] = [
                 "query": {"type": "string", "description": '搜索查询语句，默认 "*"。', "default": "*"},
                 "time_range": {
                     "type": "string",
-                    "description": '历史数据时间范围，例如 "now-24h,now"。',
+                    "description": '历史数据时间范围 "开始,结束"。相对如 "now-24h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     "default": "now-24h,now",
                 },
                 "bucket": {
@@ -718,7 +718,7 @@ PREDICTIVE_ANALYSIS_TOOLS: list[ToolDefinition] = [
                 "query": {"type": "string", "description": '搜索查询语句，默认 "*"。', "default": "*"},
                 "time_range": {
                     "type": "string",
-                    "description": '历史数据时间范围，例如 "now-24h,now"。',
+                    "description": '历史数据时间范围 "开始,结束"。相对如 "now-24h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     "default": "now-24h,now",
                 },
                 "bucket": {

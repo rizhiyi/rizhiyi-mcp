@@ -261,7 +261,7 @@ export function registerToolDefinitions(
                         const payload = {
                             error_code: 'SPL_EXECUTION_TIMEOUT',
                             message: error.message,
-                            suggestion: '请缩小 time_range、收紧查询条件或拆分查询后重试。',
+                            suggestion: '请缩小 time_range（绝对时间用 yyyy-MM-dd:HH:mm:ss，日期与时间用冒号分隔）、收紧查询条件或拆分查询后重试。',
                             retryable: true,
                             details: {
                                 timeout_seconds: error.timeoutSeconds,

@@ -84,7 +84,7 @@ export const basicLogTools: ToolDefinition[] = [
                 },
                 time_range: { 
                     type: 'string', 
-                    description: '时间范围，例如："now-1h,now"',
+                    description: '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"',
                     default: 'now-15m,now'
                 },
                 page: {
@@ -140,7 +140,7 @@ export const basicLogTools: ToolDefinition[] = [
                 },
                 time_range: { 
                     type: 'string', 
-                    description: '时间范围，例如："now-1h,now", "now/d,now+1d/d"',
+                    description: '时间范围 "开始,结束"。相对如 "now-1h,now"、"now/d,now+1d/d"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     default: 'now-15m,now'
                 },
                 pattern_options: {
@@ -239,7 +239,7 @@ export const basicLogTools: ToolDefinition[] = [
                 },
                 time_range: { 
                     type: 'string', 
-                    description: '时间范围，例如："now-1h,now","now/d,now+1d/d"',
+                    description: '时间范围 "开始,结束"。相对如 "now-1h,now"、"now/d,now+1d/d"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     default: 'now-15m,now'
                 }
             }
@@ -262,7 +262,7 @@ export const basicLogTools: ToolDefinition[] = [
                 },
                 time_range: { 
                     type: 'string', 
-                    description: '时间范围，例如："now-1h,now","now/d,now+1d/d"',
+                    description: '时间范围 "开始,结束"。相对如 "now-1h,now"、"now/d,now+1d/d"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     default: 'now-15m,now'
                 },
                 limit: {
@@ -292,7 +292,7 @@ export const basicLogTools: ToolDefinition[] = [
                 },
                 time_range: {
                     type: 'string',
-                    description: '时间范围。syntax_only 可省略；data_only/full 建议显式传入，例如 "now-15m,now"',
+                    description: '时间范围 "开始,结束"。syntax_only 可省略；data_only/full 建议显式传入。相对如 "now-15m,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     default: 'now-15m,now'
                 },
                 expected_fields: {
@@ -339,7 +339,7 @@ export const basicLogTools: ToolDefinition[] = [
                 },
                 time_range: {
                     type: 'string',
-                    description: '时间范围，例如："now-1h,now"',
+                    description: '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"',
                     default: 'now-15m,now'
                 }
             },
@@ -363,7 +363,7 @@ export const statisticalAnalysisTools: ToolDefinition[] = [
                 },
                 time_range: { 
                     type: 'string', 
-                    description: '时间范围，例如："now-1h,now"',
+                    description: '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"',
                     default: 'now-15m,now'
                 },
                 bucket: { 
@@ -399,7 +399,7 @@ export const statisticalAnalysisTools: ToolDefinition[] = [
                 },
                 time_range: { 
                     type: 'string', 
-                    description: '时间范围，例如："now-1h,now"',
+                    description: '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"',
                     default: 'now-15m,now'
                 },
                 bucket: { 
@@ -466,12 +466,12 @@ export const intelligentAnalysisTools: ToolDefinition[] = [
                 },
                 time_range_a: { 
                     type: 'string', 
-                    description: '第一时间段，例如："now-2h,now-1h"。当不提供previous_time_series_a时需提供',
+                    description: '第一时间段 "开始,结束"。相对如 "now-2h,now-1h"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。当不提供previous_time_series_a时需提供',
                     default: 'now-2h,now-1h'
                 },
                 time_range_b: { 
                     type: 'string', 
-                    description: '第二时间段，例如："now-1h,now"。当不提供previous_time_series_b时需提供',
+                    description: '第二时间段 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。当不提供previous_time_series_b时需提供',
                     default: 'now-1h,now'
                 },
                 bucket: { 
@@ -509,7 +509,7 @@ export const intelligentAnalysisTools: ToolDefinition[] = [
                 },
                 time_range: { 
                     type: 'string', 
-                    description: '时间范围，例如："now-1h,now"',
+                    description: '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"',
                     default: 'now-15m,now'
                 },
                 fields: { 
@@ -573,12 +573,12 @@ export const intelligentAnalysisTools: ToolDefinition[] = [
                 },
                 anomaly_window: { 
                     type: 'string', 
-                    description: '异常窗口时间范围，例如："now-30m,now"',
+                    description: '异常窗口时间范围 "开始,结束"。相对如 "now-30m,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     default: 'now-30m,now'
                 },
                 baseline_window: { 
                     type: 'string', 
-                    description: '基线窗口时间范围，例如："now-90m,now-60m"',
+                    description: '基线窗口时间范围 "开始,结束"。相对如 "now-90m,now-60m"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     default: 'now-90m,now-60m'
                 },
                 candidate_fields: { 
@@ -653,7 +653,7 @@ export const predictiveAnalysisTools: ToolDefinition[] = [
                 },
                 time_range: { 
                     type: 'string', 
-                    description: '历史数据时间范围，例如："now-24h,now"',
+                    description: '历史数据时间范围 "开始,结束"。相对如 "now-24h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     default: 'now-24h,now'
                 },
                 bucket: { 
@@ -710,7 +710,7 @@ export const predictiveAnalysisTools: ToolDefinition[] = [
                 },
                 time_range: { 
                     type: 'string', 
-                    description: '历史数据时间范围，例如："now-24h,now"',
+                    description: '历史数据时间范围 "开始,结束"。相对如 "now-24h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     default: 'now-24h,now'
                 },
                 bucket: { 
@@ -979,7 +979,7 @@ export const dashboardTools: ToolDefinition[] = [
                                         title: { type: 'string', description: '图表标题' },
                                         type: { type: 'string', description: 'panel 类型。当前写入优先支持 "trend" 和 "eventsTable"；若误传旧写法，服务端会自动归一到 trend + chartType。', enum: ['trend', 'eventsTable', 'pie', 'rose', 'single', 'liquidfill', 'table', 'line', 'bar', 'column', 'sunburst', 'heatmap', 'wordcloud', 'attackmap'] },
                                         query: { type: 'string', description: 'SPL 查询语句，例如: * | stats count() by hostname' },
-                                        time_range: { type: 'string', description: '时间范围，例如: -1h,now' },
+                                        time_range: { type: 'string', description: '时间范围 "开始,结束"。相对如 "-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。' },
                                         chartType: { type: 'string', description: '图表展示类型。trend 常见值包括 "line"、"area"、"scatter"、"column"、"rangeline"、"multiaxis"、"pie"、"rose"、"bar"、"sunburst"、"single"、"liquidfill"、"heatmap"、"wordcloud"、"chord"、"sankey"、"force"、"attackmap"；eventsTable 固定为 "eventsTable"。', enum: ['line', 'area', 'scatter', 'column', 'rangeline', 'multiaxis', 'pie', 'rose', 'bar', 'sunburst', 'single', 'liquidfill', 'heatmap', 'wordcloud', 'chord', 'sankey', 'force', 'attackmap', 'table', 'networkflow', 'tracing', 'eventsTable'] },
                                         xField: { type: 'string', description: '字段映射。对序列类通常表示 X 轴；对 `single` 表示展示字段；对 `pie` 若未提供 `byFields`，也兼容旧写法把它当作切分字段候选。' },
                                         yField: { type: 'string', description: '字段映射。对序列类通常表示 Y 轴；对 `single/pie` 可作为展示值字段。未传时会优先从聚合别名（如 `stats count() as cnt` 中的 `cnt`）推断。' },
@@ -1081,7 +1081,7 @@ export const dashboardTools: ToolDefinition[] = [
                         title: { type: 'string', description: '图表标题' },
                         type: { type: 'string', description: 'panel 类型。当前写入优先支持 trend / eventsTable。不要把展示样式直接填在这里；若误传旧写法，服务端会自动归一到 trend + chartType。', enum: ['trend', 'eventsTable', 'pie', 'rose', 'single', 'liquidfill', 'table', 'line', 'bar', 'column', 'sunburst', 'heatmap', 'wordcloud', 'attackmap'] },
                         query: { type: 'string', description: 'SPL 查询语句' },
-                        time_range: { type: 'string', description: '时间范围，例如 -1h,now' },
+                        time_range: { type: 'string', description: '时间范围 "开始,结束"。相对如 "-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。' },
                         chartType: { type: 'string', description: '图表展示类型。对于 type=trend，可选 line/area/scatter/column/rangeline/multiaxis/pie/rose/bar/sunburst/single/liquidfill/heatmap/wordcloud/chord/sankey/force/attackmap/table/networkflow/tracing；对于 type=eventsTable，固定为 eventsTable。', enum: ['line', 'area', 'scatter', 'column', 'rangeline', 'multiaxis', 'pie', 'rose', 'bar', 'sunburst', 'single', 'liquidfill', 'heatmap', 'wordcloud', 'chord', 'sankey', 'force', 'attackmap', 'table', 'networkflow', 'tracing', 'eventsTable'] },
                         xField: { type: 'string', description: '字段映射。对序列类通常表示 X 轴；对 `single` 表示展示字段；对 `pie` 若未提供 `byFields`，也兼容旧写法把它当作切分字段候选。' },
                         yField: { type: 'string', description: '字段映射。对序列类通常表示 Y 轴；对 `single/pie` 可作为展示值字段。未传时会优先从聚合别名（如 `cnt`）推断。' },
