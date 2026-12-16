@@ -1,30 +1,46 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 from collections.abc import Awaitable, Callable, Iterable
 from contextvars import ContextVar, Token
 import inspect
 import json
+import logging
+import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, TYPE_CHECKING
 
 from mcp import types as mcp_types
 from mcp.server.fastmcp import FastMCP
 from mcp.server.lowlevel.helper_types import ReadResourceContents
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.exceptions import McpError
 from mcp.types import Resource as MCPResource
 from mcp.types import ResourceTemplate as MCPResourceTemplate
-from mcp.types import TextContent, Tool as MCPTool
+from mcp.types import TextContent, Tool as MCPTool, ToolAnnotations as MCPToolAnnotations
 
 from .auth import describe_authorization
 from .config import RuntimeConfig
+from .rate_limiting import FixedWindowRateLimiter
 from .shared_result_store import (
     SharedResultStoreError,
     list_shared_results,
     read_shared_result,
     save_shared_result,
 )
+from .spl_guardrails import (
+    GuardrailAssessment,
+    GuardrailConfig,
+    apply_output_guardrails,
+    assess_generated_spl,
+    assess_tool_arguments,
+    guardrail_config_from_runtime,
+    merge_assessments,
+)
+from .tool_annotations import derive_tool_annotations
 from .types import ResourceDefinition, ServerContext, SharedResultSummary, ToolCallResult, ToolDefinition
+from .usage_log import UsageLogger, UsageLogStatus, create_usage_log_entry
 
 if TYPE_CHECKING:
     from .jwt_session import LogEaseJWTSession
@@ -32,23 +48,34 @@ if TYPE_CHECKING:
 
 _CURRENT_SERVER_CONTEXT: ContextVar[ServerContext | None] = ContextVar("rizhiyi_mcp_server_context", default=None)
 _CURRENT_SERVICE_STATE: ContextVar["ServiceRuntimeState | None"] = ContextVar("rizhiyi_mcp_service_state", default=None)
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
 class ServiceRuntimeState:
     route_name: str
+    rate_limiter: FixedWindowRateLimiter | None = None
+    usage_logger: UsageLogger | None = None
     session_auth: dict[str, str] = field(default_factory=dict)
     initialize_params: dict[str, dict[str, Any]] = field(default_factory=dict)
     initialized_sessions: set[str] = field(default_factory=set)
-    # OAuth Bearer 方案：session_id -> LogEaseJWTSession，生命周期与 session_auth 一致
     session_jwt_sessions: dict[str, "LogEaseJWTSession"] = field(default_factory=dict)
-    # 【关键】session 级可变 AuthContext 缓存：
-    # 由于 MCP SDK StreamableHTTP 模式会在每个请求内 restore initialize 时刻的 contextvars 快照，
-    # 后续请求通过 ContextVar.set() 注入的新 ServerContext 会被覆盖。
-    # 因此我们把 AuthContext 对象本身以 session 为粒度缓存，并在后续请求中"就地修改" headers/username，
-    # 这样 SDK restore 回来的旧快照里的 ServerContext.auth_context 仍然指向同一个可变对象，
-    # 原地修改对 tool 函数可见。
     session_auth_contexts: dict[str, "AuthContext"] = field(default_factory=dict)
+    # session_id -> 最近一次命中该 session 的单调时钟时间（秒），用于空闲 TTL 与数量淘汰。
+    session_last_seen: dict[str, float] = field(default_factory=dict)
+
+    def touch_session(self, session_id: str, *, now: float | None = None) -> None:
+        """刷新 session 的最近活跃时间。"""
+        self.session_last_seen[session_id] = time.monotonic() if now is None else now
+
+    def forget_session(self, session_id: str) -> None:
+        """从全部 session 记账结构中移除指定 session。"""
+        self.session_auth.pop(session_id, None)
+        self.initialize_params.pop(session_id, None)
+        self.initialized_sessions.discard(session_id)
+        self.session_jwt_sessions.pop(session_id, None)
+        self.session_auth_contexts.pop(session_id, None)
+        self.session_last_seen.pop(session_id, None)
 
 
 class McpServerError(Exception):
@@ -122,6 +149,12 @@ class RizhiyiFastMCPServer(FastMCP[None]):
             instructions=instructions or f"{title} Python MCP 服务已就绪。",
             streamable_http_path="/",
             json_response=True,
+            host=runtime_config.mcp_http_host,
+            transport_security=TransportSecuritySettings(
+                enable_dns_rebinding_protection=runtime_config.mcp_enable_dns_rebinding_protection,
+                allowed_hosts=runtime_config.mcp_allowed_hosts,
+                allowed_origins=runtime_config.mcp_allowed_origins,
+            ),
         )
 
     def _setup_handlers(self) -> None:
@@ -154,11 +187,44 @@ class RizhiyiFastMCPServer(FastMCP[None]):
             return mcp_types.ServerResult(prompt)
 
         async def handle_tool_call(req: mcp_types.CallToolRequest) -> mcp_types.ServerResult:
+            started_at = time.perf_counter()
+            usage_status: UsageLogStatus = "error"
+            usage_error_code: str | None = None
             try:
-                result = await self.call_tool(req.params.name, req.params.arguments or {})
+                decision = (
+                    self.service_state.rate_limiter.consume(
+                        route_name=self.route_name,
+                        tool_name=req.params.name,
+                    )
+                    if self.service_state.rate_limiter is not None
+                    else None
+                )
+                if decision is not None and not decision.allowed:
+                    usage_status = "ok-limited"
+                    usage_error_code = "RATE_LIMIT_EXCEEDED"
+                    payload = {
+                        "error_code": "RATE_LIMIT_EXCEEDED",
+                        "message": "工具调用频率已超过当前固定窗口上限。",
+                        "suggestion": f"请在 {decision.retry_after_seconds} 秒后重试。",
+                        "retryable": True,
+                        "details": decision.to_details(),
+                    }
+                    result = ToolCallResult(
+                        structured_content=payload,
+                        content=[{"type": "text", "text": self._json_dump(payload)}],
+                        is_error=True,
+                    )
+                else:
+                    result = await self._execute_tool_with_guardrails(
+                        req.params.name,
+                        req.params.arguments or {},
+                    )
+                    usage_status = "error" if result.is_error else "ok"
+                    usage_error_code = self._extract_result_error_code(result)
             except McpServerError as exc:
+                usage_error_code = str(exc.data.get("error_code") or "TOOL_CALL_FAILED")
                 payload = {
-                    "error_code": exc.data.get("error_code") or "TOOL_CALL_FAILED",
+                    "error_code": usage_error_code,
                     "message": str(exc),
                     "details": exc.data or None,
                 }
@@ -168,8 +234,9 @@ class RizhiyiFastMCPServer(FastMCP[None]):
                     is_error=True,
                 )
             except Exception as exc:
+                usage_error_code = "UNEXPECTED_TOOL_ERROR"
                 payload = {
-                    "error_code": "UNEXPECTED_TOOL_ERROR",
+                    "error_code": usage_error_code,
                     "message": str(exc),
                 }
                 result = ToolCallResult(
@@ -178,6 +245,17 @@ class RizhiyiFastMCPServer(FastMCP[None]):
                     is_error=True,
                 )
 
+            await self._write_usage_log(
+                tool_name=req.params.name,
+                status=usage_status,
+                duration_ms=round((time.perf_counter() - started_at) * 1000),
+                error_code=usage_error_code,
+                guardrail=(
+                    result.structured_content.get("guardrail")
+                    if isinstance(result.structured_content.get("guardrail"), dict)
+                    else None
+                ),
+            )
             return mcp_types.ServerResult(
                 mcp_types.CallToolResult(
                     content=[self._to_content_block(item) for item in result.content],
@@ -194,12 +272,51 @@ class RizhiyiFastMCPServer(FastMCP[None]):
         self._mcp_server.request_handlers[mcp_types.GetPromptRequest] = handle_get_prompt
         self._mcp_server.request_handlers[mcp_types.CallToolRequest] = handle_tool_call
 
+    async def _write_usage_log(
+        self,
+        *,
+        tool_name: str,
+        status: UsageLogStatus,
+        duration_ms: int,
+        error_code: str | None,
+        guardrail: dict[str, Any] | None,
+    ) -> None:
+        usage_logger = self.service_state.usage_logger
+        if usage_logger is None:
+            return
+        try:
+            context = get_current_server_context()
+            request_meta = context.request_meta
+            await usage_logger.write(
+                create_usage_log_entry(
+                    session_id=request_meta.session_id,
+                    server_name=request_meta.server_name or self.route_name,
+                    tool=tool_name,
+                    route_name=request_meta.route_name or self.route_name,
+                    status=status,
+                    duration_ms=duration_ms,
+                    # Basic 认证不注入 username 参数（见 auth.py），身份这里从凭据里取。
+                    user=context.auth_context.username
+                    or (context.auth_context.authorization.username if context.auth_context.authorization else None),
+                    error_code=error_code,
+                    guardrail=guardrail,
+                )
+            )
+        except Exception:
+            _LOGGER.exception("写入 MCP 使用日志失败")
+
+    @staticmethod
+    def _extract_result_error_code(result: ToolCallResult) -> str | None:
+        value = result.structured_content.get("error_code")
+        return value if isinstance(value, str) and value else None
+
     async def list_tools(self) -> list[MCPTool]:
         return [
             MCPTool(
                 name=tool.name,
                 description=tool.description,
                 inputSchema=tool.input_schema,
+                annotations=MCPToolAnnotations(**derive_tool_annotations(tool.name)),
             )
             for tool in self._custom_tool_definitions()
         ]
@@ -233,16 +350,9 @@ class RizhiyiFastMCPServer(FastMCP[None]):
             ]
 
         try:
-            envelope = read_shared_result(self.runtime_config, uri)
+            envelope = read_shared_result(self.runtime_config, uri, route_name=self.route_name)
         except SharedResultStoreError as exc:
             raise self._to_shared_result_error(exc, uri) from exc
-
-        if envelope.route_name != self.route_name:
-            raise McpServerError(
-                "资源不存在。请确认 resource_uri 是否来自当前 server。",
-                code=-32004,
-                data={"uri": uri},
-            )
 
         return [
             ReadResourceContents(
@@ -251,17 +361,160 @@ class RizhiyiFastMCPServer(FastMCP[None]):
             )
         ]
 
+    async def _execute_tool_with_guardrails(
+        self,
+        name: str,
+        arguments: dict | None,
+    ) -> ToolCallResult:
+        safe_arguments = arguments or {}
+        guardrail_config = guardrail_config_from_runtime(self.runtime_config)
+        assessment = assess_tool_arguments(
+            guardrail_config,
+            route_name=self.route_name,
+            tool_name=name,
+            arguments=safe_arguments,
+        )
+        if assessment.should_block:
+            return self._build_guardrail_block_result(assessment)
+
+        # 工具执行超时无条件生效：护栏 enforce 只决定阈值，不再决定“是否超时”。
+        # 未命中护栏执行路径时回退到与护栏解耦的 upstream_timeout_seconds。
+        if (
+            guardrail_config.enabled
+            and guardrail_config.mode == "enforce"
+            and (assessment.queries or self.route_name == "log-tools")
+        ):
+            timeout_seconds = guardrail_config.exec_timeout_seconds
+        else:
+            timeout_seconds = self.runtime_config.upstream_timeout_seconds
+
+        try:
+            invocation = self.call_tool(name, safe_arguments)
+            result = await asyncio.wait_for(invocation, timeout=timeout_seconds)
+        except asyncio.TimeoutError:
+            timeout_text = f"{timeout_seconds:g}"
+            payload = {
+                "error_code": "SPL_EXECUTION_TIMEOUT",
+                "message": f"工具执行超过时长上限 {timeout_text} 秒。",
+                "suggestion": "请缩小 time_range（绝对时间用 yyyy-MM-dd:HH:mm:ss，日期与时间用冒号分隔）、收紧查询条件或拆分查询后重试。",
+                "retryable": True,
+                "details": {
+                    "timeout_seconds": timeout_seconds,
+                    "guardrail": assessment.to_details(),
+                },
+                "guardrail": assessment.to_details(),
+            }
+            return ToolCallResult(
+                structured_content=payload,
+                content=[{"type": "text", "text": self._json_dump(payload)}],
+                is_error=True,
+            )
+
+        generated_assessment = assess_generated_spl(
+            guardrail_config,
+            route_name=self.route_name,
+            tool_name=name,
+            payload=result.structured_content,
+        )
+        assessment = merge_assessments(assessment, generated_assessment)
+        if generated_assessment.should_block:
+            return self._build_guardrail_block_result(assessment)
+        return self._apply_guardrails_to_result(result, assessment, guardrail_config)
+
     async def call_tool(self, name: str, arguments: dict | None) -> ToolCallResult:
         safe_arguments = arguments or {}
-
         handler = self._tool_handlers.get(name)
         if handler is not None:
             return await self._invoke_tool_handler(handler, safe_arguments)
 
-        raise McpServerError(
-            f"未知工具: {name}",
-            code=-32601,
-            data={"name": name},
+        raise McpServerError(f"未知工具: {name}", code=-32601, data={"name": name})
+
+    async def close_session(self, session_id: str) -> bool:
+        """关闭并移除指定 session 的 SDK transport（用于空闲回收 / 数量淘汰）。
+
+        SDK 的 StreamableHTTPSessionManager 没有公开的按 session 关闭接口，
+        这里从其内部登记表取出 transport 并 terminate()，确保不是只删引用。
+        """
+        manager = self.session_manager
+        instances = getattr(manager, "_server_instances", None)
+        if not isinstance(instances, dict):
+            return False
+        transport = instances.pop(session_id, None)
+        owners = getattr(manager, "_session_owners", None)
+        if isinstance(owners, dict):
+            owners.pop(session_id, None)
+        if transport is None:
+            return False
+        try:
+            await transport.terminate()
+        except Exception:
+            _LOGGER.exception("关闭 MCP session transport 失败: %s", session_id)
+            return False
+        return True
+
+    def _build_guardrail_block_result(
+        self,
+        assessment: GuardrailAssessment,
+    ) -> ToolCallResult:
+        payload = {
+            "error_code": "SPL_GUARDRAIL_BLOCKED",
+            "message": assessment.message,
+            "suggestion": (
+                "请移除写入、删除、导出或外部访问命令，缩小时间范围，"
+                "并为子搜索增加显式限额后重试。"
+            ),
+            "retryable": False,
+            "details": assessment.to_details(),
+            "guardrail": assessment.to_details(),
+        }
+        return ToolCallResult(
+            structured_content=payload,
+            content=[{"type": "text", "text": self._json_dump(payload)}],
+            is_error=True,
+        )
+
+    def _apply_guardrails_to_result(
+        self,
+        result: ToolCallResult,
+        assessment: GuardrailAssessment,
+        guardrail_config: GuardrailConfig,
+    ) -> ToolCallResult:
+        if not guardrail_config.enabled:
+            return result
+
+        guarded_structured, sanitized_values, truncated_events, truncated_paths = (
+            apply_output_guardrails(result.structured_content, guardrail_config)
+        )
+        assessment.sanitized_values += sanitized_values
+        assessment.truncated_events += truncated_events
+        assessment.truncated_paths.extend(truncated_paths)
+
+        if not isinstance(guarded_structured, dict):
+            guarded_structured = {"value": guarded_structured}
+        if assessment.queries or assessment.sanitized_values or assessment.truncated_events:
+            guarded_structured["guardrail"] = assessment.to_details()
+
+        if truncated_events:
+            guarded_content = [{"type": "text", "text": self._json_dump(guarded_structured)}]
+        else:
+            guarded_content, _, _, _ = apply_output_guardrails(
+                result.content,
+                guardrail_config,
+            )
+            if assessment.queries or assessment.sanitized_values:
+                warning = self._json_dump({"guardrail": assessment.to_details()})
+                if isinstance(guarded_content, list):
+                    guarded_content = list(guarded_content)
+                    guarded_content.append({"type": "text", "text": warning})
+            if not isinstance(guarded_content, list):
+                guarded_content = [{"type": "text", "text": self._json_dump(guarded_content)}]
+
+        if assessment.queries or assessment.sanitized_values or assessment.truncated_events:
+            guarded_structured["guardrail"] = assessment.to_details()
+        return ToolCallResult(
+            structured_content=guarded_structured,
+            content=guarded_content,
+            is_error=result.is_error,
         )
 
     async def _invoke_tool_handler(self, handler: Any, arguments: dict[str, Any]) -> ToolCallResult:
@@ -368,7 +621,10 @@ class RizhiyiFastMCPServer(FastMCP[None]):
         return ResourceDefinition(
             uri=envelope.resource_uri,
             name=envelope.resource_title,
-            description=f"{self.title} 工具结果资源，过期时间 {envelope.expires_at}。",
+            description=(
+                f"type={envelope.result_kind} | tool={envelope.tool_name} | "
+                f"expires_at={envelope.expires_at} | {envelope.summary.text}"
+            ),
             mime_type=envelope.resource_mime_type,
         )
 
@@ -392,7 +648,9 @@ class RizhiyiFastMCPServer(FastMCP[None]):
         data = {"error_code": error.code}
         if uri is not None:
             data["uri"] = uri
-        return McpServerError(message, code=-32004, data=data)
+        # TS maps resource read failures to InvalidParams (-32602); keep the
+        # protocol-visible code identical across both implementations.
+        return McpServerError(message, code=-32602, data=data)
 
     @staticmethod
     def _to_protocol_error(error: McpServerError) -> McpError:

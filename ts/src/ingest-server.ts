@@ -55,7 +55,7 @@ export function createIngestServer(context: ServerContext): McpServer {
         list_available_pipeline_agent_groups: async (parameters: Record<string, unknown>) => handleToolExecution('list_available_pipeline_agent_groups', () => ingestModule.listAvailablePipelineAgentGroups(parameters), parameters),
     };
 
-    registerToolDefinitions(server, ingestServerTools, handlers);
+    registerToolDefinitions(server, ingestServerTools, handlers, context);
 
     async function handleToolExecution(toolName: string, executor: () => Promise<any>, params: any) {
         try {
@@ -113,7 +113,7 @@ export function createIngestServer(context: ServerContext): McpServer {
 }
 
 async function startServer(): Promise<void> {
-    const server = createIngestServer(createServerContextForStdio());
+    const server = createIngestServer(createServerContextForStdio(process.env, 'ingest'));
     const transport = new StdioServerTransport();
     await server.connect(transport);
     console.error('Rizhiyi Ingest MCP 服务器已启动');

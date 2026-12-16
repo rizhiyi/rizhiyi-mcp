@@ -152,6 +152,9 @@ CLAUDE.md
 .trae
 .trae/
 
+# opencode local config (contains local paths & credentials)
+opencode.json
+
 # api response files
 api-responses/
 docs/
@@ -167,3 +170,7 @@ __pycache__/
 .venv/
 python/.venv/
 *.egg-info/
+.pytest-tmp-*/
+
+# agent workspace (local memory & session data)
+.workbuddy-ai/

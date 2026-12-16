@@ -2,7 +2,6 @@
 export interface LogReduceParams {
     query: string;
     time_range: string;
-    index_name?: string;
     pattern_options?: {
         initial_dist?: string;
         alpha?: string;
@@ -58,6 +57,10 @@ export interface LogReduceResponse {
     sid?: string;
     job_status?: string;
     total_hits?: number;
+    in_progress?: boolean;
+    deadline_ms?: number;
+    retry_after_ms?: number;
+    message?: string;
     tree_layer?: {
         clusters?: LogReducePatternCluster[];
     };
@@ -159,6 +162,7 @@ export interface SharedResultEnvelope<TPayload = unknown> {
     created_at: string;
     expires_at: string;
     tool_name: string;
+    route_name?: string;
     result_kind: SharedResultKind;
     source_query?: string;
     time_range?: string;
@@ -284,6 +288,11 @@ export interface PeriodComparisonResult {
 // 根因分析接口
 export interface RootCauseAnalysisResult {
     analyzed_fields: string[];
+    sample_based?: boolean;
+    query_budget?: {
+        candidate_fields: number;
+        max_exact_slices: number;
+    };
     distribution_drift: Array<{
         field: string;
         drift_score: number;
@@ -335,13 +344,14 @@ export interface HttpClientConfig {
     headers: Record<string, string>;
     httpsAgent?: any;
     username?: string;
+    timeoutMs?: number;
+    queryCache?: import('./query-cache.js').QueryCache;
 }
 
 // 通用查询参数
 export interface BaseQueryParams {
     query?: string;
     time_range: string;
-    index_name?: string;
     page?: number;
     size?: number;
     limit?: number; // backward compatibility alias, do not pass directly to /search/sheets

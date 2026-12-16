@@ -53,7 +53,7 @@ export function createDashboardServer(context: ServerContext): McpServer {
         remove_dashboard_panel: async (parameters: Record<string, unknown>) => handleToolExecution('remove_dashboard_panel', () => dashboardModule.removeDashboardPanel(parameters), parameters)
     };
 
-    registerToolDefinitions(server, dashboardServerTools, handlers);
+    registerToolDefinitions(server, dashboardServerTools, handlers, context);
 
     async function handleToolExecution(toolName: string, executor: () => Promise<any>, params: any) {
         try {
@@ -110,7 +110,7 @@ export function createDashboardServer(context: ServerContext): McpServer {
 }
 
 async function startServer(): Promise<void> {
-    const server = createDashboardServer(createServerContextForStdio());
+    const server = createDashboardServer(createServerContextForStdio(process.env, 'dashboard'));
     const transport = new StdioServerTransport();
     await server.connect(transport);
     console.error('Rizhiyi Dashboard MCP 服务器已启动');

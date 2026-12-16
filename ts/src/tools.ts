@@ -48,6 +48,27 @@ function withSharedResourceHint(tools: ToolDefinition[]): ToolDefinition[] {
     }));
 }
 
+const analysisGuidance: Record<string, string> = {
+    trend_summary: ' 这是时间序列基础结果；后续识别异常点应优先复用本工具返回的 resource_uri。没有明显峰值或异常迹象时，不要自动继续调用根因、关联或日志聚类工具。',
+    anomaly_points: ' 优先复用 trend_summary 的时间序列。若没有异常点，默认停止扩展分析；只有用户明确要求继续检查字段或根因时才继续。',
+    period_compare: ' 如果已有两个窗口的时间序列，应传 previous_time_series_a/b 或 resource_uri_a/b；只有用户要求字段差异时才传 compare_fields。',
+    root_cause_suggestions: ' 这是深度分析工具，只有异常窗口和基线窗口已确定，或用户明确要求根因定位时调用；优先复用已有样例和候选字段。',
+    correlation_analysis: ' 仅在用户要求字段关联、共现或数值滞后关系时调用；不要把它作为异常概要的默认步骤。',
+    log_reduce_pattern: ' 仅用于重复日志模板和模式发现，不用于普通趋势或异常概要。',
+    log_reduce_preview: ' 仅在用户明确要求日志模式，或已有证据表明错误模板聚集时调用；该工具可能需要轮询。',
+    trend_forecast: ' 用于预测未来走势，不作为普通异常排查的默认步骤。',
+    anomaly_alert: ' 用于告警判断，不作为普通异常排查的默认步骤。'
+};
+
+function withAnalysisGuidance(tools: ToolDefinition[]): ToolDefinition[] {
+    return tools.map((tool) => ({
+        ...tool,
+        description: analysisGuidance[tool.name] && !tool.description.includes('不要自动继续调用')
+            ? `${tool.description}${analysisGuidance[tool.name]}`
+            : tool.description
+    }));
+}
+
 // 基础日志工具
 export const basicLogTools: ToolDefinition[] = [
     {
@@ -63,13 +84,8 @@ export const basicLogTools: ToolDefinition[] = [
                 },
                 time_range: { 
                     type: 'string', 
-                    description: '时间范围，例如："now-1h,now"',
+                    description: '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"',
                     default: 'now-15m,now'
-                },
-                index_name: { 
-                    type: 'string', 
-                    description: '索引名称', 
-                    default: 'yotta' 
                 },
                 page: {
                     type: 'integer',
@@ -124,13 +140,8 @@ export const basicLogTools: ToolDefinition[] = [
                 },
                 time_range: { 
                     type: 'string', 
-                    description: '时间范围，例如："now-1h,now", "now/d,now+1d/d"',
+                    description: '时间范围 "开始,结束"。相对如 "now-1h,now"、"now/d,now+1d/d"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     default: 'now-15m,now'
-                },
-                index_name: { 
-                    type: 'string', 
-                    description: '索引名称', 
-                    default: 'yotta' 
                 },
                 pattern_options: {
                     type: 'object',
@@ -175,7 +186,7 @@ export const basicLogTools: ToolDefinition[] = [
     },
     {
         name: 'log_reduce_preview',
-        description: '根据任务ID(sid)轮询并返回日志聚类结果。适合回答“最近有哪些重复日志模式”“哪几类 raw_message/错误模式最常见”。当 `analyze_patterns=true` 时，会在返回聚类结果的同时，对每个聚类模式补充时间分布、突发性、周期性、异常点和重要性分析，适合继续判断哪些模式更值得优先排查。',
+        description: '根据任务ID(sid)轮询并返回日志聚类结果。适合回答“最近有哪些重复日志模式”“哪几类 raw_message/错误模式最常见”。聚类可能需要数分钟；若本次调用内未完成，会返回 in_progress=true 与 sid，请继续用同一 sid 调用本工具，不要把这种进度结果当作失败。当 `analyze_patterns=true` 时，会在返回聚类结果的同时，对每个聚类模式补充时间分布、突发性、周期性、异常点和重要性分析，适合继续判断哪些模式更值得优先排查。',
         inputSchema: {
             type: 'object',
             properties: {
@@ -194,8 +205,13 @@ export const basicLogTools: ToolDefinition[] = [
                 },
                 retry_interval: {
                     type: 'integer',
-                    description: '重试间隔(毫秒)',
-                    default: 5000
+                    description: '首次重试延迟(毫秒)，后续按指数退避，默认 1000',
+                    default: 1000
+                },
+                deadline_ms: {
+                    type: 'integer',
+                    description: '轮询总 deadline（毫秒），默认 20000，且不会超过工具执行超时（预留 3 秒收尾）。超时返回 sid、job_status 与 in_progress=true 供后续继续查询',
+                    default: 20000
                 },
                 analyze_patterns: {
                     type: 'boolean',
@@ -223,13 +239,8 @@ export const basicLogTools: ToolDefinition[] = [
                 },
                 time_range: { 
                     type: 'string', 
-                    description: '时间范围，例如："now-1h,now","now/d,now+1d/d"',
+                    description: '时间范围 "开始,结束"。相对如 "now-1h,now"、"now/d,now+1d/d"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     default: 'now-15m,now'
-                },
-                index_name: { 
-                    type: 'string', 
-                    description: '索引名称', 
-                    default: 'yotta' 
                 }
             }
         }
@@ -251,13 +262,8 @@ export const basicLogTools: ToolDefinition[] = [
                 },
                 time_range: { 
                     type: 'string', 
-                    description: '时间范围，例如："now-1h,now","now/d,now+1d/d"',
+                    description: '时间范围 "开始,结束"。相对如 "now-1h,now"、"now/d,now+1d/d"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     default: 'now-15m,now'
-                },
-                index_name: { 
-                    type: 'string', 
-                    description: '索引名称', 
-                    default: 'yotta' 
                 },
                 limit: {
                     type: 'integer',
@@ -286,13 +292,8 @@ export const basicLogTools: ToolDefinition[] = [
                 },
                 time_range: {
                     type: 'string',
-                    description: '时间范围。syntax_only 可省略；data_only/full 建议显式传入，例如 "now-15m,now"',
+                    description: '时间范围 "开始,结束"。syntax_only 可省略；data_only/full 建议显式传入。相对如 "now-15m,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     default: 'now-15m,now'
-                },
-                index_name: {
-                    type: 'string',
-                    description: '索引名称',
-                    default: 'yotta'
                 },
                 expected_fields: {
                     type: 'array',
@@ -325,7 +326,26 @@ export const basicLogTools: ToolDefinition[] = [
             required: ['query']
         }
     },
-    
+    {
+        name: 'data_overview',
+        description: '数据概览：返回指定时间范围内的日志总量和基础统计。只用于数量/整体情况概览；趋势、异常和根因请使用对应分析工具。',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                query: {
+                    type: 'string',
+                    description: '搜索查询语句，默认"*"',
+                    default: '*'
+                },
+                time_range: {
+                    type: 'string',
+                    description: '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"',
+                    default: 'now-15m,now'
+                }
+            },
+            required: ['time_range']
+        }
+    }
 ];
 
 // 统计分析工具
@@ -343,18 +363,12 @@ export const statisticalAnalysisTools: ToolDefinition[] = [
                 },
                 time_range: { 
                     type: 'string', 
-                    description: '时间范围，例如："now-1h,now"',
+                    description: '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"',
                     default: 'now-15m,now'
-                },
-                index_name: { 
-                    type: 'string', 
-                    description: '索引名称', 
-                    default: 'yotta' 
                 },
                 bucket: { 
                     type: 'string', 
-                    description: '可选，固定聚合桶(如 1m/5m/1h)',
-                    default: '5m'
+                    description: '可选，固定聚合桶(如 1m/5m/1h)；不传则按 time_range 自动选择。'
                 },
                 metric_field: { 
                     type: 'string', 
@@ -385,18 +399,12 @@ export const statisticalAnalysisTools: ToolDefinition[] = [
                 },
                 time_range: { 
                     type: 'string', 
-                    description: '时间范围，例如："now-1h,now"',
+                    description: '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"',
                     default: 'now-15m,now'
-                },
-                index_name: { 
-                    type: 'string', 
-                    description: '索引名称', 
-                    default: 'yotta' 
                 },
                 bucket: { 
                     type: 'string', 
-                    description: '可选，固定聚合桶(如 1m/5m/1h)',
-                    default: '5m'
+                    description: '可选，固定聚合桶(如 1m/5m/1h)；不传则按 time_range 自动选择。'
                 },
                 metric_field: { 
                     type: 'string', 
@@ -458,23 +466,17 @@ export const intelligentAnalysisTools: ToolDefinition[] = [
                 },
                 time_range_a: { 
                     type: 'string', 
-                    description: '第一时间段，例如："now-2h,now-1h"。当不提供previous_time_series_a时需提供',
+                    description: '第一时间段 "开始,结束"。相对如 "now-2h,now-1h"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。当不提供previous_time_series_a时需提供',
                     default: 'now-2h,now-1h'
                 },
                 time_range_b: { 
                     type: 'string', 
-                    description: '第二时间段，例如："now-1h,now"。当不提供previous_time_series_b时需提供',
+                    description: '第二时间段 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。当不提供previous_time_series_b时需提供',
                     default: 'now-1h,now'
-                },
-                index_name: { 
-                    type: 'string', 
-                    description: '索引名称', 
-                    default: 'yotta' 
                 },
                 bucket: { 
                     type: 'string', 
-                    description: '时间桶大小，如"1m"、"5m"、"1h"',
-                    default: '5m'
+                    description: '时间桶大小，如"1m"、"5m"、"1h"；不传则按 time_range 自动选择。'
                 },
                 compare_fields: { 
                     type: 'array',
@@ -507,13 +509,8 @@ export const intelligentAnalysisTools: ToolDefinition[] = [
                 },
                 time_range: { 
                     type: 'string', 
-                    description: '时间范围，例如："now-1h,now"',
+                    description: '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"',
                     default: 'now-15m,now'
-                },
-                index_name: { 
-                    type: 'string', 
-                    description: '索引名称', 
-                    default: 'yotta' 
                 },
                 fields: { 
                     type: 'array',
@@ -576,18 +573,13 @@ export const intelligentAnalysisTools: ToolDefinition[] = [
                 },
                 anomaly_window: { 
                     type: 'string', 
-                    description: '异常窗口时间范围，例如："now-30m,now"',
+                    description: '异常窗口时间范围 "开始,结束"。相对如 "now-30m,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     default: 'now-30m,now'
                 },
                 baseline_window: { 
                     type: 'string', 
-                    description: '基线窗口时间范围，例如："now-90m,now-60m"',
+                    description: '基线窗口时间范围 "开始,结束"。相对如 "now-90m,now-60m"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     default: 'now-90m,now-60m'
-                },
-                index_name: { 
-                    type: 'string', 
-                    description: '索引名称', 
-                    default: 'yotta' 
                 },
                 candidate_fields: { 
                     type: 'array',
@@ -604,6 +596,12 @@ export const intelligentAnalysisTools: ToolDefinition[] = [
                     type: 'integer',
                     description: '返回最重要的 K 个漂移字段和可疑切片，默认5',
                     default: 5
+                },
+                max_candidates: {
+                    type: 'integer',
+                    description: '根因分析最多检查的候选字段数，默认6，最大6。',
+                    default: 6,
+                    maximum: 6
                 },
                 field_value_limit: {
                     type: 'integer',
@@ -655,18 +653,12 @@ export const predictiveAnalysisTools: ToolDefinition[] = [
                 },
                 time_range: { 
                     type: 'string', 
-                    description: '历史数据时间范围，例如："now-24h,now"',
+                    description: '历史数据时间范围 "开始,结束"。相对如 "now-24h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     default: 'now-24h,now'
-                },
-                index_name: { 
-                    type: 'string', 
-                    description: '索引名称', 
-                    default: 'yotta' 
                 },
                 bucket: { 
                     type: 'string', 
-                    description: '时间桶大小，如"1m"、"5m"、"1h"',
-                    default: '5m'
+                    description: '时间桶大小，如"1m"、"5m"、"1h"；不传则按 time_range 自动选择。'
                 },
                 horizon: {
                     type: 'integer',
@@ -718,18 +710,12 @@ export const predictiveAnalysisTools: ToolDefinition[] = [
                 },
                 time_range: { 
                     type: 'string', 
-                    description: '历史数据时间范围，例如："now-24h,now"',
+                    description: '历史数据时间范围 "开始,结束"。相对如 "now-24h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     default: 'now-24h,now'
-                },
-                index_name: { 
-                    type: 'string', 
-                    description: '索引名称', 
-                    default: 'yotta' 
                 },
                 bucket: { 
                     type: 'string', 
-                    description: '时间桶大小，如"1m"、"5m"、"1h"',
-                    default: '5m'
+                    description: '时间桶大小，如"1m"、"5m"、"1h"；不传则按 time_range 自动选择。'
                 },
                 method: {
                     type: 'string',
@@ -993,7 +979,7 @@ export const dashboardTools: ToolDefinition[] = [
                                         title: { type: 'string', description: '图表标题' },
                                         type: { type: 'string', description: 'panel 类型。当前写入优先支持 "trend" 和 "eventsTable"；若误传旧写法，服务端会自动归一到 trend + chartType。', enum: ['trend', 'eventsTable', 'pie', 'rose', 'single', 'liquidfill', 'table', 'line', 'bar', 'column', 'sunburst', 'heatmap', 'wordcloud', 'attackmap'] },
                                         query: { type: 'string', description: 'SPL 查询语句，例如: * | stats count() by hostname' },
-                                        time_range: { type: 'string', description: '时间范围，例如: -1h,now' },
+                                        time_range: { type: 'string', description: '时间范围 "开始,结束"。相对如 "-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。' },
                                         chartType: { type: 'string', description: '图表展示类型。trend 常见值包括 "line"、"area"、"scatter"、"column"、"rangeline"、"multiaxis"、"pie"、"rose"、"bar"、"sunburst"、"single"、"liquidfill"、"heatmap"、"wordcloud"、"chord"、"sankey"、"force"、"attackmap"；eventsTable 固定为 "eventsTable"。', enum: ['line', 'area', 'scatter', 'column', 'rangeline', 'multiaxis', 'pie', 'rose', 'bar', 'sunburst', 'single', 'liquidfill', 'heatmap', 'wordcloud', 'chord', 'sankey', 'force', 'attackmap', 'table', 'networkflow', 'tracing', 'eventsTable'] },
                                         xField: { type: 'string', description: '字段映射。对序列类通常表示 X 轴；对 `single` 表示展示字段；对 `pie` 若未提供 `byFields`，也兼容旧写法把它当作切分字段候选。' },
                                         yField: { type: 'string', description: '字段映射。对序列类通常表示 Y 轴；对 `single/pie` 可作为展示值字段。未传时会优先从聚合别名（如 `stats count() as cnt` 中的 `cnt`）推断。' },
@@ -1095,7 +1081,7 @@ export const dashboardTools: ToolDefinition[] = [
                         title: { type: 'string', description: '图表标题' },
                         type: { type: 'string', description: 'panel 类型。当前写入优先支持 trend / eventsTable。不要把展示样式直接填在这里；若误传旧写法，服务端会自动归一到 trend + chartType。', enum: ['trend', 'eventsTable', 'pie', 'rose', 'single', 'liquidfill', 'table', 'line', 'bar', 'column', 'sunburst', 'heatmap', 'wordcloud', 'attackmap'] },
                         query: { type: 'string', description: 'SPL 查询语句' },
-                        time_range: { type: 'string', description: '时间范围，例如 -1h,now' },
+                        time_range: { type: 'string', description: '时间范围 "开始,结束"。相对如 "-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。' },
                         chartType: { type: 'string', description: '图表展示类型。对于 type=trend，可选 line/area/scatter/column/rangeline/multiaxis/pie/rose/bar/sunburst/single/liquidfill/heatmap/wordcloud/chord/sankey/force/attackmap/table/networkflow/tracing；对于 type=eventsTable，固定为 eventsTable。', enum: ['line', 'area', 'scatter', 'column', 'rangeline', 'multiaxis', 'pie', 'rose', 'bar', 'sunburst', 'single', 'liquidfill', 'heatmap', 'wordcloud', 'chord', 'sankey', 'force', 'attackmap', 'table', 'networkflow', 'tracing', 'eventsTable'] },
                         xField: { type: 'string', description: '字段映射。对序列类通常表示 X 轴；对 `single` 表示展示字段；对 `pie` 若未提供 `byFields`，也兼容旧写法把它当作切分字段候选。' },
                         yField: { type: 'string', description: '字段映射。对序列类通常表示 Y 轴；对 `single/pie` 可作为展示值字段。未传时会优先从聚合别名（如 `cnt`）推断。' },
@@ -2006,10 +1992,10 @@ export const ingestTools: ToolDefinition[] = [
 ];
 
 export const searchTools: ToolDefinition[] = [
-    ...withOutputControls(withSharedResourceHint(basicLogTools)),
-    ...withOutputControls(withSharedResourceHint(statisticalAnalysisTools)),
-    ...withOutputControls(withSharedResourceHint(intelligentAnalysisTools)),
-    ...withOutputControls(withSharedResourceHint(predictiveAnalysisTools))
+    ...withOutputControls(withAnalysisGuidance(withSharedResourceHint(basicLogTools))),
+    ...withOutputControls(withAnalysisGuidance(withSharedResourceHint(statisticalAnalysisTools))),
+    ...withOutputControls(withAnalysisGuidance(withSharedResourceHint(intelligentAnalysisTools))),
+    ...withOutputControls(withAnalysisGuidance(withSharedResourceHint(predictiveAnalysisTools)))
 ];
 
 export const dashboardServerTools: ToolDefinition[] = [
@@ -2176,67 +2162,74 @@ function createTypedAlertTools(): ToolDefinition[] {
     return [
         tool(
             'create_keyword_alert',
-            '创建【关键字监控】（category=0）：基于搜索关键字 + 时间窗口 count 的最基础告警，适用于"某时间段内某类日志超过 N 条"类场景。check_condition.function=count（不含 field），statistics_field 必须留空（传了会被拦截）。',
-            ['name', 'query', 'check_condition'],
+            '创建【关键字监控】（category=0）：基于搜索关键字 + 时间窗口 count 的最基础告警，适用于"某时间段内某类日志超过 N 条"类场景。check_condition.function=count（不含 field），statistics_field 必须留空（传了会被拦截）。check_condition.timerange 必填（如 "-5min"、"-1h"），executor_id（运行用户）必填。',
+            ['name', 'query', 'check_condition', 'executor_id'],
             {
                 query: { type: 'string', description: '查询/检索语句，必填。此处为原生查询字符串，不包含 stats 聚合。' },
+                executor_id: { type: 'integer', description: '运行用户 ID，必填。' },
             }
         ),
         tool(
             'create_field_stat_alert',
-            '创建【字段统计监控】（category=1）：对指定数值字段做聚合统计告警（avg/sum/max/min 等）。check_condition.field 必填（数值字段名如 apache.req_time），check_condition.function 指定聚合函数。query 可含 stats...by 做分组，此时 segmentation_field 设为分组字段。',
-            ['name', 'query', 'check_condition'],
+            '创建【字段统计监控】（category=1）：对指定数值字段做聚合统计告警（avg/sum/max/min 等）。check_condition.field 必填（数值字段名如 apache.req_time），check_condition.function 指定聚合函数。query 可含 stats...by 做分组，此时 segmentation_field 设为分组字段。check_condition.timerange 必填（如 "-10m"），executor_id（运行用户）必填。',
+            ['name', 'query', 'check_condition', 'executor_id'],
             {
                 query: { type: 'string', description: '查询/检索语句，必填。可含 stats ... by 分组语句。' },
                 statistics_field: { type: 'string', description: '要聚合统计的字段名；与 check_condition.field 配合。' },
+                executor_id: { type: 'integer', description: '运行用户 ID，必填。' },
             }
         ),
         tool(
             'create_baseline_alert',
-            '创建【连续统计监控】（category=2）：基于基线值对比的连续统计告警，常见于"业务调用高耗时统计"等场景。check_condition 必须含 base_value（基线值）和 base_comparator（比较运算符，如 >），可含 field 指定统计字段。',
-            ['name', 'query', 'check_condition'],
+            '创建【连续统计监控】（category=2）：基于基线值对比的连续统计告警，常见于"业务调用高耗时统计"等场景。check_condition 必须含 base_value（基线值）和 base_comparator（比较运算符，如 >），可含 field 指定统计字段。check_condition.timerange 必填（如 "-10m"），executor_id（运行用户）必填。',
+            ['name', 'query', 'check_condition', 'executor_id'],
             {
                 query: { type: 'string', description: '查询/检索语句，必填。' },
+                executor_id: { type: 'integer', description: '运行用户 ID，必填。' },
             }
         ),
         tool(
             'create_surge_alert',
-            '创建【突变异常监控】（category=3）：基于时间窗口基线对比的突变检测告警，适用于"某字段值突然飙升"类场景。check_condition 必须含 base_timerange（基线时间范围，如 now-2m,now-1m），可含 field 指定监控字段，threshold 含百分比格式（如 info:50%;high:200%）。',
-            ['name', 'query', 'check_condition'],
+            '创建【突变异常监控】（category=3）：基于时间窗口基线对比的突变检测告警，适用于"某字段值突然飙升"类场景。check_condition 必须含 base_timerange（基线时间范围，如 now-2m,now-1m），可含 field 指定监控字段，threshold 含百分比格式（如 info:50%;high:200%）。check_condition.timerange 必填（如 "-1m"），executor_id（运行用户）必填。',
+            ['name', 'query', 'check_condition', 'executor_id'],
             {
                 query: { type: 'string', description: '查询/检索语句，必填。' },
+                executor_id: { type: 'integer', description: '运行用户 ID，必填。' },
             }
         ),
         tool(
             'create_spl_alert',
-            '创建【SPL 统计监控】（category=4）：query 传入完整 SPL（含 stats/inputlookup 等）做复杂聚合，dataset_ids 一般为 []。check_condition.field = stats 输出列（如 cnt）。仅当查询需要完整 SPL 语法时才用本类型；简单计数请用 create_keyword_alert。',
-            ['name', 'query', 'check_condition'],
+            '创建【SPL 统计监控】（category=4）：query 传入完整 SPL（含 stats/inputlookup 等）做复杂聚合，dataset_ids 一般为 []。check_condition.field = stats 输出列（如 cnt）。check_condition.timerange 必填（如 "-1m"），executor_id（运行用户）必填。仅当查询需要完整 SPL 语法时才用本类型；简单计数请用 create_keyword_alert。',
+            ['name', 'query', 'check_condition', 'executor_id'],
             {
                 query: { type: 'string', description: '完整 SPL 查询语句（含 stats/inputlookup 等），必填。结果需产生 check_condition.field 指定的输出列。' },
+                executor_id: { type: 'integer', description: '运行用户 ID，必填。' },
             }
         ),
         tool(
             'create_stream_lookup_alert',
-            '创建【流式 lookup 监控】（category=5）：基于 lookup 关联 + 流式计算的实时告警。需 topic 指定流式数据源（如 raw_message），query 含 lookup...on...| where 做关联过滤。check_condition.timerange 通常为 "m"；check_interval/interval_unit 通常为 0（由流式驱动）。',
-            ['name', 'query', 'topic', 'check_condition'],
+            '创建【流式 lookup 监控】（category=5）：基于 lookup 关联 + 流式计算的实时告警。需 topic 指定流式数据源（如 raw_message），query 含 lookup...on...| where 做关联过滤。check_condition.timerange 通常为 "m"；check_interval/interval_unit 通常为 0（由流式驱动）。executor_id（运行用户）必填。',
+            ['name', 'query', 'topic', 'check_condition', 'executor_id'],
             {
                 query: { type: 'string', description: '查询/检索语句，必填。此处含 lookup...on... 与 where 过滤。' },
                 topic: { type: 'string', description: '流式数据源（如 raw_message），必填。' },
+                executor_id: { type: 'integer', description: '运行用户 ID，必填。' },
             }
         ),
         tool(
             'create_stream_agg_alert',
-            '创建【流式聚合监控】（category=6）：基于流式计算 + stats 聚合的实时告警。需 topic 指定流式数据源（如 raw_message），query 含 stats...by+where 做流式聚合统计（区别于 cat=5 的 lookup+where）。check_condition 通常仅 threshold；check_interval/interval_unit 通常为 0；window 不带 - 前缀（如 "10m"）。',
-            ['name', 'query', 'topic'],
+            '创建【流式聚合监控】（category=6）：基于流式计算 + stats 聚合的实时告警。需 topic 指定流式数据源（如 raw_message），query 含 stats...by+where 做流式聚合统计（区别于 cat=5 的 lookup+where）。check_condition 通常仅 threshold；check_interval/interval_unit 通常为 0；window 不带 - 前缀（如 "10m"）。executor_id（运行用户）必填。',
+            ['name', 'query', 'topic', 'executor_id'],
             {
                 query: { type: 'string', description: '查询/检索语句，必填。此处含 stats ... by 与 where 做流式聚合。' },
                 topic: { type: 'string', description: '流式数据源（如 raw_message），必填。' },
+                executor_id: { type: 'integer', description: '运行用户 ID，必填。' },
             }
         ),
         tool(
             'create_composite_alert',
-            '创建【联合监控】（category=19）：组合多个子监控的联合告警。composite_info 必填（operator=or/and + children 数组，每项含 alert_uuid 和 watched_level）。query 通常为 *，check_condition.threshold=auto 典型；check_interval/interval_unit 通常为 0。',
-            ['name', 'composite_info'],
+            '创建【联合监控】（category=19）：组合多个子监控的联合告警。composite_info 必填（operator=or/and + children 数组，每项含 alert_uuid 和 watched_level）。query 通常为 *，check_condition.threshold=auto 典型；check_interval/interval_unit 通常为 0。executor_id（运行用户）必填。',
+            ['name', 'composite_info', 'executor_id'],
             {
                 query: { type: 'string', description: '通常传 "*"。' },
                 composite_info: {
@@ -2244,6 +2237,7 @@ function createTypedAlertTools(): ToolDefinition[] {
                     additionalProperties: true,
                     description: '联合监控定义，必填。结构：{"operator": "or|and", "children": [{"alert_uuid": "<子监控UUID>", "watched_level": ["info","low","mid","high"], "children": null}]}；也可传 JSON 字符串。'
                 },
+                executor_id: { type: 'integer', description: '运行用户 ID，必填。' },
             }
         ),
     ];
@@ -2310,6 +2304,65 @@ export const alertTools: ToolDefinition[] = [
                 id_list: { type: 'string', description: '兼容字段：逗号分隔的 ID 列表，例如 "214,1178"。当 ids 缺省时读取此字段。' },
                 fields: { type: 'string', description: '自定义返回字段。' },
                 permits: { type: 'string', description: '是否返回权限集合。' }
+            }
+        }
+    },
+    {
+        name: 'get_triggered_alerts',
+        description:
+            '获取【已触发告警】的详情列表（读告警执行历史，不是读配置）。' +
+            '数据来自 index=monitor appname:alert_record 的告警执行记录，逐条返回六个要素：' +
+            '告警名称、触发时间、可能涉及的实体、触发级别、触发值、事件描述，并附带来源标记（entity_source/description_source）。' +
+            '默认看最近 24 小时内真正触发了的告警（issue_alert:true 且非恢复）。' +
+            '不传 alert_id / alert_name 即返回全系统所有监控的告警，不需要传通配符。' +
+            'entity_fields 用于指定从告警结果记录里取哪些字段作为实体，默认 ["result.appname","result.ip"]，' +
+            '可换成 ["result.hostname","result.src_ip"] 等任意 result.* 字段。' +
+            '要下钻原始日志请拿 search_url（需 include_search_url=true）或改用日志检索服务。',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                alert_id: { type: 'integer', description: '只看某个监控的触发记录（对应 alert_id:<n>）。可选；不传则不限监控。' },
+                alert_name: {
+                    type: 'string',
+                    description:
+                        '按告警名称过滤。可选；不传即不限名称。' +
+                        '默认精确匹配；支持 * 通配符（如 "交换机*" 匹配前缀、"*攻击*" 匹配包含）。' +
+                        '名称里的空格、中文、方括号、斜杠等都会被正确转义，无需自己处理。'
+                },
+                time_range: {
+                    type: 'string',
+                    description: '时间范围。相对写法推荐 "-24h,now"（"-7d,now" / "-30m,now" 同理，两端日志易版本通用）；也支持 "now-24h,now"（会自动归一化）与 epoch 毫秒 "1790076698110,1790681498110"。',
+                    default: '-24h,now'
+                },
+                levels: {
+                    type: 'array',
+                    items: { type: 'string', enum: ['critical', 'high', 'mid', 'low', 'info'] },
+                    description: '按触发级别过滤，可多选。可选；不传则**全部级别**（等于 critical, high, mid, low, info）。'
+                },
+                entity_fields: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: '实体字段名列表，取告警结果记录里的字段（result. 前缀），例如 ["result.appname","result.ip"] 或 ["result.hostname","result.src_ip"]。',
+                    default: ['result.appname', 'result.ip']
+                },
+                include_recovery: {
+                    type: 'boolean',
+                    description: '是否把恢复记录（is_recovery:true，级别为 no_alert）也一并返回。默认 false，只看触发。',
+                    default: false
+                },
+                include_search_url: {
+                    type: 'boolean',
+                    description: '是否返回每条告警的日志检索跳转链接（单条约 600 字节，默认关闭以控制体积）。',
+                    default: false
+                },
+                timezone: { type: 'string', description: '触发时间的输出时区。', default: 'Asia/Shanghai' },
+                size: { type: 'integer', description: '每页返回条数。', default: 20 },
+                page: { type: 'integer', description: '页码，从 0 开始。', default: 0 },
+                sort: {
+                    type: 'string',
+                    description: '排序字段，前缀 - 表示降序。可选 timestamp/event_time/alert_level/alert_id/value，默认 "-timestamp"。',
+                    default: '-timestamp'
+                }
             }
         }
     },

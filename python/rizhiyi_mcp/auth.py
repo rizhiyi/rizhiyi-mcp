@@ -121,23 +121,17 @@ def build_auth_context_from_authorization(
 
     authorization = parse_authorization_header(authorization_header)
 
-    # 优先用显式传入的 username，否则从 authorization 里提取
+    # 只从 apikey 的 `user:secret` 里拆分 username：这类部署要求把 username 作为
+    # query 参数传（避免中文用户名写不进 HTTP header）。
+    #
+    # Basic 认证不能这么做——凭据本身就在 Authorization 头里，而另一类日志易版本
+    # 会直接拒绝该参数（4104 Parameters 中不支持传入 username），注入反而把请求打挂。
+    # 显式传入的 LOGEASE_USERNAME 仍然优先。
     username = explicit_username
-    if username is None:
-        if authorization.kind == "basic":
-            username = authorization.username
-        elif authorization.kind == "apikey":
-            username = authorization.username
-        elif authorization.kind == "bearer":
-            username = authorization.username  # 通常为 None，后续 JWTSession 从 introspect 回填
+    if username is None and authorization.kind == "apikey":
+        username = authorization.username
 
-    # Bearer 方案不直接把原始 token 写入上游 Authorization；
-    # 真正请求日志易的 Authorization 将在 JWTSession 阶段回填为日志易 JWT。
-    if authorization.kind == "bearer":
-        upstream_headers: dict[str, str] = {}
-    else:
-        upstream_headers = {"Authorization": authorization.raw_authorization}
-
+    upstream_headers = {} if authorization.kind == "bearer" else {"Authorization": authorization.raw_authorization}
     return AuthContext(
         authorization=authorization,
         headers=upstream_headers,

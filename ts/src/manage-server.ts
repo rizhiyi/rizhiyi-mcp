@@ -140,6 +140,7 @@ export function createManageServer(context: ServerContext): McpServer {
     baseURL: httpClientConfig.baseURL,
     headers: httpClientConfig.headers,
     httpsAgent: httpClientConfig.httpsAgent,
+    timeout: httpClientConfig.timeoutMs,
   });
 
   async function generateAndExecuteApiCall(apiPath: string, apiMethod: string, params: Record<string, any>) {
@@ -353,13 +354,13 @@ export function createManageServer(context: ServerContext): McpServer {
 
       return formatManageSuccess(result, parameters as Record<string, any>);
     }
-  });
+  }, context);
 
   return server;
 }
 
 async function startServer(): Promise<void> {
-  const server = createManageServer(createServerContextForStdio());
+  const server = createManageServer(createServerContextForStdio(process.env, 'manage'));
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

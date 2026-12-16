@@ -25,7 +25,7 @@ export class LogSearchModule {
     /**
      * 生成精准溯源链接
      */
-    private generateQuickLinks(row: any, originalQuery: string, timeRange: string, indexName: string): Record<string, string> {
+    private generateQuickLinks(row: any, originalQuery: string, timeRange: string): Record<string, string> {
         const links: Record<string, string> = {};
         if (!this.baseURL) return links;
 
@@ -38,11 +38,6 @@ export class LogSearchModule {
         // 基础参数
         const baseParams = new URLSearchParams();
         baseParams.append('time_range', timeRange);
-        if (indexName) baseParams.append('index_name', indexName); // 注意：Web端参数可能不叫index_name，通常是datasets或隐含
-        // Web UI 通常使用 datasets=["index_name"]，这里简化处理，或者忽略 index_name 如果它是默认的 yotta
-        // 根据用户提供的样例: datasets=[] (空数组), app_id=45. 
-        // 既然无法准确知道 Web 端对应的 datasets 格式，且通常 search 页面默认会选当前 index，我们暂时只传 query 和 time_range
-        // 补充：用户提供的 URL 包含 searchMode=intelligent
         baseParams.append('searchMode', 'intelligent');
 
         // 遍历行数据中的字段
@@ -244,7 +239,6 @@ export class LogSearchModule {
     async executeLogSearchSheet(
         query: string, 
         timeRange: string, 
-        indexName: string = "yotta", 
         pagingOrLimit: number | { page?: number; size?: number; limit?: number } = 20,
         fields?: string[]
     ): Promise<ApiResponse<LogSearchResponse>> {
@@ -254,7 +248,6 @@ export class LogSearchModule {
             const params = {
                 query,
                 time_range: timeRange,
-                index_name: indexName,
                 page,
                 size
             };
@@ -282,7 +275,7 @@ export class LogSearchModule {
 
             // 为每行数据注入 _links
             hits = hits.map(row => {
-                const links = this.generateQuickLinks(row, query, timeRange, indexName);
+                const links = this.generateQuickLinks(row, query, timeRange);
                 return { ...row, _links: links };
             });
 
@@ -332,7 +325,6 @@ export class LogSearchModule {
     async executeLogReducePattern(
         query: string,
         timeRange: string,
-        indexName: string = "yotta",
         patternOptions: LogReduceParams['pattern_options'] = {}
     ): Promise<ApiResponse<LogReduceResponse>> {
         try {
@@ -342,7 +334,6 @@ export class LogSearchModule {
             const requestData = {
                 query,
                 time_range: timeRange,
-                index_name: indexName,
                 mask_url: true,
                 initial_dist: patternOptions?.initial_dist || '0.01',
                 alpha: patternOptions?.alpha || '1.8',
@@ -377,27 +368,23 @@ export class LogSearchModule {
     async executeLogReducePreview(
         sid: string,
         maxRetries: number = 10,
-        retryInterval: number = 5000
+        retryInterval: number = 1000,
+        deadlineMs: number = 20000
     ): Promise<ApiResponse<LogReduceResponse>> {
         try {
             const apiPath = `/api/v3/search/preview/logreduce/`;
-            
-            // 轮询获取结果
-            const result = await this.client.pollUntilComplete<any>(
-                apiPath,
-                (response) => {
-                    // 检查是否完成
-                    return response.data?.job_status === 'COMPLETED' || 
-                           response.data?.job_status === 'FAILED' ||
-                           response.error !== undefined;
-                },
-                maxRetries,
-                retryInterval,
-                {
-                    sid: sid
-                },
-                {
-                    timeout: 30000, // 增加超时时间到 30 秒
+            const startedAt = Date.now();
+            const retries = Math.max(1, Math.floor(maxRetries));
+            const deadline = Math.max(1000, deadlineMs);
+            const initialDelay = Math.max(500, retryInterval);
+            let lastResult: ApiResponse<any> | undefined;
+
+            for (let attempt = 0; attempt < retries; attempt += 1) {
+                // 单次请求不能吃掉整个 deadline，否则外层工具超时会先于本工具的
+                // 轮询收尾触发，调用方只能拿到 SPL_EXECUTION_TIMEOUT 和丢失的 sid。
+                const remainingMs = Math.max(1000, deadline - (Date.now() - startedAt));
+                const result = await this.client.get<any>(apiPath, { sid }, {
+                    timeout: Math.min(30000, remainingMs),
                     transformResponse: [(data: any) => {
                         // 处理 API 返回重复 result 键的问题
                         if (typeof data === 'string') {
@@ -412,21 +399,68 @@ export class LogSearchModule {
                         }
                         return data;
                     }]
+                });
+                lastResult = result;
+                if (result.error) return result;
+                const status = String(result.data?.job_status || '').toUpperCase();
+                // 注意：任务 RUNNING 时上游也可能返回 tree_layer.clusters=[]，
+                // 空数组不能当作“已完成”，否则会提前返回 0 条模式。
+                const patternsBody = result.data?.result?.body;
+                const treeClusters = result.data?.tree_layer?.clusters;
+                const hasPatterns = (Array.isArray(patternsBody) && patternsBody.length > 0)
+                    || (Array.isArray(treeClusters) && treeClusters.length > 0);
+                if (status === 'COMPLETED' || status === 'FAILED' || hasPatterns) {
+                    return this.normalizeLogReducePreviewResult(result, sid);
                 }
-            );
-            
+                if (Date.now() - startedAt >= deadline || attempt >= retries - 1) break;
+                const delay = Math.min(initialDelay * (2 ** attempt), 8000, deadline - (Date.now() - startedAt));
+                if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+            }
+
+            // 任务仍在执行不是失败：上游聚类可能需要数分钟。返回可继续轮询的
+            // 进度结果（sid + job_status），避免调用方把“还在跑”当成错误终止。
+            const data = lastResult?.data;
+            const jobStatus = data?.job_status || 'RUNNING';
+            return {
+                status: lastResult?.status,
+                data: {
+                    sid,
+                    job_status: jobStatus,
+                    in_progress: true,
+                    total_hits: Number(data?.tree_layer?.total_hits ?? data?.result?.total_hits ?? 0),
+                    result: [],
+                    deadline_ms: deadline,
+                    retry_after_ms: 2000,
+                    message: `聚类任务仍在执行（job_status=${jobStatus}）。请稍后使用 sid=${sid} 再次调用 log_reduce_preview。`
+                },
+                message: '日志聚类任务尚未完成，已返回可继续查询的任务信息'
+            };
+        } catch (error: any) {
+            return {
+                error: error.message,
+                message: `获取日志聚类分析结果出错: ${error.message}`
+            };
+        }
+    }
+
+    private normalizeLogReducePreviewResult(result: ApiResponse<any>, requestedSid?: string): ApiResponse<LogReduceResponse> {
             if (result.error) {
                 return result;
             }
 
             const data = result.data;
             
-            // 确定结果数据位置：可能在 result.body 或 tree_layer.clusters
-            let patterns = [];
-            if (data?.result?.body) {
-                patterns = data.result.body;
-            } else if (data?.tree_layer?.clusters) {
-                patterns = data.tree_layer.clusters;
+            // 确定结果数据位置：可能在 result.body 或 tree_layer.clusters。
+            // 上游 RUNNING 时也可能给出空的 body / clusters，优先取非空的一份。
+            const body = data?.result?.body;
+            const clusters = data?.tree_layer?.clusters;
+            let patterns: any[] = [];
+            if (Array.isArray(body) && body.length > 0) {
+                patterns = body;
+            } else if (Array.isArray(clusters) && clusters.length > 0) {
+                patterns = clusters;
+            } else if (Array.isArray(body)) {
+                patterns = body;
             }
 
             // 移除 _cus_raw 字段以节省上下文空间
@@ -441,18 +475,13 @@ export class LogSearchModule {
             return {
                 status: result.status,
                 data: {
-                    sid: data?.sid,
+                    // 上游预览接口不保证回传 sid，回填调用方传入的 sid 以保证可继续轮询。
+                    sid: data?.sid || requestedSid,
                     job_status: data?.job_status,
-                    total_hits: data?.result?.total_hits || 0,
+                    total_hits: Number(data?.tree_layer?.total_hits ?? data?.result?.total_hits ?? 0),
                     result: patterns
                 }
             };
-        } catch (error: any) {
-            return {
-                error: error.message,
-                message: `获取日志聚类分析结果出错: ${error.message}`
-            };
-        }
     }
 
     /**
@@ -460,15 +489,13 @@ export class LogSearchModule {
      */
     async executeListFields(
         query: string,
-        timeRange: string,
-        indexName: string = "yotta"
+        timeRange: string
     ): Promise<ApiResponse<FieldsListResponse>> {
         try {
             const apiPath = '/api/v3/search/sheets/';
             const params = {
                 query,
                 time_range: timeRange,
-                index_name: indexName,
                 page: 0,
                 size: 0,  // 设置 size=0 只获取字段信息，不返回数据行
                 fields: true  // 明确请求字段信息
@@ -519,7 +546,6 @@ export class LogSearchModule {
         field: string,
         query: string,
         timeRange: string,
-        indexName: string = "yotta",
         limit: number = 100
     ): Promise<ApiResponse<FieldValuesListResponse>> {
         try {
@@ -530,7 +556,6 @@ export class LogSearchModule {
             const params = {
                 query: fieldQuery,
                 time_range: timeRange,
-                index_name: indexName,
                 page: 0,
                 size: limit,
                 fields: true  // 获取字段统计信息
@@ -616,7 +641,6 @@ export class LogSearchModule {
     async executeQueryDataPrecheck(
         query: string,
         timeRange: string,
-        indexName: string = 'yotta',
         sampleSize: number = 20,
         terminatedAfterSize: number = 100,
         sampleFields?: string[]
@@ -625,7 +649,6 @@ export class LogSearchModule {
             const result = await this.client.get<any>('/api/v3/search/sheets/', {
                 query,
                 time_range: timeRange,
-                index_name: indexName,
                 size: sampleSize,
                 fields: true,
                 timeline: 'false',
@@ -677,7 +700,6 @@ export class LogSearchModule {
     async executeQueryPrecheck(params: {
         query: string;
         time_range?: string;
-        index_name?: string;
         mode?: QueryPrecheckMode;
         expected_fields?: string[];
         field_mapping?: Record<string, any>;
@@ -688,7 +710,6 @@ export class LogSearchModule {
         const {
             query,
             time_range: timeRange = 'now-15m,now',
-            index_name: indexName = 'yotta',
             mode = 'full',
             expected_fields: expectedFields,
             field_mapping: fieldMapping,
@@ -723,7 +744,6 @@ export class LogSearchModule {
             const dataResult = await this.executeQueryDataPrecheck(
                 query,
                 timeRange,
-                indexName,
                 sampleSize,
                 terminatedAfterSize,
                 mergedSampleFields.length > 0 ? mergedSampleFields : undefined
@@ -802,7 +822,6 @@ export class LogSearchModule {
     async executeTimeSeriesCounts(
         query: string,
         timeRange: string,
-        indexName: string = "yotta",
         bucket: string = "5m",
         metricField?: string
     ): Promise<ApiResponse<{ points: Array<{ time: number; count: number }> }>> {
@@ -819,7 +838,6 @@ export class LogSearchModule {
             const result = await this.client.get<any>('/api/v3/search/sheets/', {
                 query: tsQuery,
                 time_range: timeRange,
-                index_name: indexName,
                 page: 0,
                 size: 100
             });
@@ -857,89 +875,4 @@ export class LogSearchModule {
         }
     }
 
-    /**
-     * 获取数据概览 - 使用stats管道命令
-     */
-    async executeDataOverview(
-        query: string,
-        timeRange: string,
-        indexName: string = "yotta",
-        metricField?: string,
-        percentiles: number[] = [50, 90, 99]
-    ): Promise<ApiResponse<any>> {
-        try {
-            const durationMs = this.parseDurationMs(timeRange);
-            
-            if (metricField) {
-                // 获取基础统计数据
-                const statsQuery = `${query || '*'} | stats count, min(${metricField}), max(${metricField}), avg(${metricField}), sum(${metricField})`;
-                const statsResponse = await this.executeLogSearchSheet(statsQuery, timeRange, indexName, 100);
-                const statsRows = this.extractRows(statsResponse.data);
-                
-                if (statsRows.length > 0) {
-                    const stats = statsRows[0];
-                    
-                    // 获取百分位数数据
-                    let percentilesData = {};
-                    if (percentiles.length > 0) {
-                        const percentileList = percentiles.join(', ');
-                        const percQuery = `${query || '*'} | stats pct(${metricField}, ${percentileList}) as p`;
-                        const percResponse = await this.executeLogSearchSheet(percQuery, timeRange, indexName, 100);
-                        const percRows = this.extractRows(percResponse.data);
-                        
-                        if (percRows.length > 0) {
-                            const percResult = percRows[0];
-                            percentilesData = percentiles.reduce((acc, p) => {
-                                const key = `p.${p}`;
-                                if (percResult[key] !== undefined) {
-                                    acc[`p${p}`] = percResult[key];
-                                }
-                                return acc;
-                            }, {} as Record<string, number>);
-                        }
-                    }
-                    
-                    return {
-                        status: 200,
-                        data: {
-                            overview: {
-                                total_count: stats.count || 0,
-                                min: stats[`min(${metricField})`] || 0,
-                                max: stats[`max(${metricField})`] || 0,
-                                avg: stats[`avg(${metricField})`] || 0,
-                                sum: stats[`sum(${metricField})`] || 0,
-                                percentiles: percentilesData,
-                                window_ms: durationMs,
-                                metric_field: metricField
-                            },
-                            time_range: timeRange,
-                            index_name: indexName
-                        }
-                    };
-                }
-            }
-            
-            // 默认行为：计算总命中数和每秒事件数
-            const summary = await this.executeLogSearchSheet(query || '*', timeRange, indexName, 1);
-            const total = (summary.data as any)?.results?.total_hits ?? 0;
-            const eps = durationMs > 0 ? (total / (durationMs / 1000)) : 0;
-            return {
-                status: 200,
-                data: {
-                    overview: {
-                        total_hits: total,
-                        window_ms: durationMs,
-                        events_per_second: Number(eps.toFixed(4))
-                    },
-                    time_range: timeRange,
-                    index_name: indexName
-                }
-            };
-        } catch (error: any) {
-            return {
-                error: error.message,
-                message: `获取数据概览出错: ${error.message}`
-            };
-        }
-    }
 }

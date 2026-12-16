@@ -64,7 +64,44 @@ def with_shared_resource_hint(tools: list[ToolDefinition]) -> list[ToolDefinitio
     return enriched
 
 
+ANALYSIS_GUIDANCE = {
+    "trend_summary": " 这是时间序列基础结果；后续识别异常点应优先复用本工具返回的 resource_uri。没有明显峰值或异常迹象时，不要自动继续调用根因、关联或日志聚类工具。",
+    "anomaly_points": " 优先复用 trend_summary 的时间序列。若没有异常点，默认停止扩展分析；只有用户明确要求继续检查字段或根因时才继续。",
+    "period_compare": " 如果已有两个窗口的时间序列，应传 previous_time_series_a/b 或 resource_uri_a/b；只有用户要求字段差异时才传 compare_fields。",
+    "root_cause_suggestions": " 这是深度分析工具，只有异常窗口和基线窗口已确定，或用户明确要求根因定位时调用；优先复用已有样例和候选字段。",
+    "correlation_analysis": " 仅在用户要求字段关联、共现或数值滞后关系时调用；不要把它作为异常概要的默认步骤。",
+    "log_reduce_pattern": " 仅用于重复日志模板和模式发现，不用于普通趋势或异常概要。",
+    "log_reduce_preview": " 仅在用户明确要求日志模式，或已有证据表明错误模板聚集时调用；该工具可能需要轮询。",
+    "trend_forecast": " 用于预测未来走势，不作为普通异常排查的默认步骤。",
+    "anomaly_alert": " 用于告警判断，不作为普通异常排查的默认步骤。",
+}
+
+
+def with_analysis_guidance(tools: list[ToolDefinition]) -> list[ToolDefinition]:
+    return [
+        ToolDefinition(
+            name=tool.name,
+            description=(tool.description + ANALYSIS_GUIDANCE[tool.name])
+            if tool.name in ANALYSIS_GUIDANCE and "不要自动继续调用" not in tool.description
+            else tool.description,
+            input_schema=tool.input_schema,
+        )
+        for tool in tools
+    ]
+
+
 BASIC_LOG_TOOLS: list[ToolDefinition] = [
+    ToolDefinition(
+        name="data_overview",
+        description="数据概览：返回指定时间范围内的日志总量和基础统计。只用于数量/整体情况概览；趋势、异常和根因请使用对应分析工具。",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": '搜索查询语句，默认 "*"。', "default": "*"},
+                "time_range": {"type": "string", "description": '时间范围 "开始,结束"。相对如 "now-15m,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"。', "default": "now-15m,now"},
+            },
+        },
+    ),
     ToolDefinition(
         name="log_search_sheet",
         description=(
@@ -82,13 +119,8 @@ BASIC_LOG_TOOLS: list[ToolDefinition] = [
                 },
                 "time_range": {
                     "type": "string",
-                    "description": '时间范围，例如 "now-1h,now"。',
+                    "description": '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"。',
                     "default": "now-15m,now",
-                },
-                "index_name": {
-                    "type": "string",
-                    "description": "索引名称。",
-                    "default": "yotta",
                 },
                 "page": {
                     "type": "integer",
@@ -143,13 +175,8 @@ BASIC_LOG_TOOLS: list[ToolDefinition] = [
                 },
                 "time_range": {
                     "type": "string",
-                    "description": '时间范围，例如 "now-1h,now"。',
+                    "description": '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"。',
                     "default": "now-15m,now",
-                },
-                "index_name": {
-                    "type": "string",
-                    "description": "索引名称。",
-                    "default": "yotta",
                 },
                 "pattern_options": {
                     "type": "object",
@@ -188,6 +215,7 @@ BASIC_LOG_TOOLS: list[ToolDefinition] = [
         name="log_reduce_preview",
         description=(
             "根据任务 ID(sid)轮询并返回日志聚类结果。适合回答“最近有哪些重复日志模式”“哪几类 raw_message/错误模式最常见”。"
+            "聚类可能需要数分钟；若本次调用内未完成，会返回 in_progress=true 与 sid，请继续用同一 sid 调用本工具，不要把这种进度结果当作失败。"
             "当 `analyze_patterns=true` 时，会在返回聚类结果的同时，对每个聚类模式补充时间分布、突发性、周期性、异常点和重要性分析。"
         ),
         input_schema={
@@ -208,8 +236,16 @@ BASIC_LOG_TOOLS: list[ToolDefinition] = [
                 },
                 "retry_interval": {
                     "type": "integer",
-                    "description": "重试间隔（毫秒）。",
-                    "default": 5000,
+                    "description": "首次重试延迟（毫秒），后续按指数退避。",
+                    "default": 1000,
+                },
+                "deadline_ms": {
+                    "type": "integer",
+                    "description": (
+                        "轮询总 deadline（毫秒），默认 20000，且不会超过工具执行超时（预留 3 秒收尾）。"
+                        "超时返回 sid、job_status 与 in_progress=true 供后续继续查询。"
+                    ),
+                    "default": 20000,
                 },
                 "analyze_patterns": {
                     "type": "boolean",
@@ -237,13 +273,8 @@ BASIC_LOG_TOOLS: list[ToolDefinition] = [
                 },
                 "time_range": {
                     "type": "string",
-                    "description": '时间范围，例如 "now-1h,now"。',
+                    "description": '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"。',
                     "default": "now-15m,now",
-                },
-                "index_name": {
-                    "type": "string",
-                    "description": "索引名称。",
-                    "default": "yotta",
                 },
             },
         },
@@ -265,13 +296,8 @@ BASIC_LOG_TOOLS: list[ToolDefinition] = [
                 },
                 "time_range": {
                     "type": "string",
-                    "description": '时间范围，例如 "now-1h,now"。',
+                    "description": '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"。',
                     "default": "now-15m,now",
-                },
-                "index_name": {
-                    "type": "string",
-                    "description": "索引名称。",
-                    "default": "yotta",
                 },
                 "limit": {
                     "type": "integer",
@@ -300,13 +326,8 @@ BASIC_LOG_TOOLS: list[ToolDefinition] = [
                 },
                 "time_range": {
                     "type": "string",
-                    "description": '时间范围。syntax_only 可省略；data_only/full 建议显式传入，例如 "now-15m,now"。',
+                    "description": '时间范围 "开始,结束"。syntax_only 可省略；data_only/full 建议显式传入。相对如 "now-15m,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     "default": "now-15m,now",
-                },
-                "index_name": {
-                    "type": "string",
-                    "description": "索引名称。",
-                    "default": "yotta",
                 },
                 "expected_fields": {
                     "type": "array",
@@ -355,14 +376,12 @@ STATISTICAL_ANALYSIS_TOOLS: list[ToolDefinition] = [
                 "query": {"type": "string", "description": '搜索查询语句，默认 "*"。', "default": "*"},
                 "time_range": {
                     "type": "string",
-                    "description": '时间范围，例如 "now-1h,now"。',
+                    "description": '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"。',
                     "default": "now-15m,now",
                 },
-                "index_name": {"type": "string", "description": "索引名称。", "default": "yotta"},
                 "bucket": {
                     "type": "string",
-                    "description": '可选，固定聚合桶（如 1m/5m/1h）。',
-                    "default": "5m",
+                    "description": '可选，固定聚合桶（如 1m/5m/1h）；不传则按 time_range 自动选择。',
                 },
                 "metric_field": {
                     "type": "string",
@@ -392,14 +411,12 @@ STATISTICAL_ANALYSIS_TOOLS: list[ToolDefinition] = [
                 "query": {"type": "string", "description": '搜索查询语句，默认 "*"。', "default": "*"},
                 "time_range": {
                     "type": "string",
-                    "description": '时间范围，例如 "now-1h,now"。',
+                    "description": '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"。',
                     "default": "now-15m,now",
                 },
-                "index_name": {"type": "string", "description": "索引名称。", "default": "yotta"},
                 "bucket": {
                     "type": "string",
-                    "description": '可选，固定聚合桶（如 1m/5m/1h）。',
-                    "default": "5m",
+                    "description": '可选，固定聚合桶（如 1m/5m/1h）；不传则按 time_range 自动选择。',
                 },
                 "metric_field": {
                     "type": "string",
@@ -464,19 +481,17 @@ INTELLIGENT_ANALYSIS_TOOLS: list[ToolDefinition] = [
                 },
                 "time_range_a": {
                     "type": "string",
-                    "description": '第一时间段，例如 "now-2h,now-1h"。',
+                    "description": '第一时间段 "开始,结束"。相对如 "now-2h,now-1h"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     "default": "now-2h,now-1h",
                 },
                 "time_range_b": {
                     "type": "string",
-                    "description": '第二时间段，例如 "now-1h,now"。',
+                    "description": '第二时间段 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     "default": "now-1h,now",
                 },
-                "index_name": {"type": "string", "description": "索引名称。", "default": "yotta"},
                 "bucket": {
                     "type": "string",
-                    "description": '时间桶大小，如 "1m"、"5m"、"1h"。',
-                    "default": "5m",
+                    "description": '时间桶大小，如 "1m"、"5m"、"1h"；不传则按 time_range 自动选择。',
                 },
                 "compare_fields": {
                     "type": "array",
@@ -508,10 +523,9 @@ INTELLIGENT_ANALYSIS_TOOLS: list[ToolDefinition] = [
                 "query": {"type": "string", "description": '搜索查询语句，默认 "*"。', "default": "*"},
                 "time_range": {
                     "type": "string",
-                    "description": '时间范围，例如 "now-1h,now"。',
+                    "description": '时间范围 "开始,结束"。相对如 "now-1h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 "2026-12-11:00:00:00,2026-12-11:07:00:00"。',
                     "default": "now-15m,now",
                 },
-                "index_name": {"type": "string", "description": "索引名称。", "default": "yotta"},
                 "fields": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -572,15 +586,14 @@ INTELLIGENT_ANALYSIS_TOOLS: list[ToolDefinition] = [
                 "query": {"type": "string", "description": '搜索查询语句，默认 "*"。', "default": "*"},
                 "anomaly_window": {
                     "type": "string",
-                    "description": '异常窗口时间范围，例如 "now-30m,now"。',
+                    "description": '异常窗口时间范围 "开始,结束"。相对如 "now-30m,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     "default": "now-30m,now",
                 },
                 "baseline_window": {
                     "type": "string",
-                    "description": '基线窗口时间范围，例如 "now-90m,now-60m"。',
+                    "description": '基线窗口时间范围 "开始,结束"。相对如 "now-90m,now-60m"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     "default": "now-90m,now-60m",
                 },
-                "index_name": {"type": "string", "description": "索引名称。", "default": "yotta"},
                 "candidate_fields": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -596,6 +609,12 @@ INTELLIGENT_ANALYSIS_TOOLS: list[ToolDefinition] = [
                     "type": "integer",
                     "description": "返回最重要的 K 个漂移字段和可疑切片。",
                     "default": 5,
+                },
+                "max_candidates": {
+                    "type": "integer",
+                    "description": "根因分析最多检查的候选字段数，默认6，最大6。",
+                    "default": 6,
+                    "maximum": 6,
                 },
                 "field_value_limit": {
                     "type": "integer",
@@ -646,14 +665,12 @@ PREDICTIVE_ANALYSIS_TOOLS: list[ToolDefinition] = [
                 "query": {"type": "string", "description": '搜索查询语句，默认 "*"。', "default": "*"},
                 "time_range": {
                     "type": "string",
-                    "description": '历史数据时间范围，例如 "now-24h,now"。',
+                    "description": '历史数据时间范围 "开始,结束"。相对如 "now-24h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     "default": "now-24h,now",
                 },
-                "index_name": {"type": "string", "description": "索引名称。", "default": "yotta"},
                 "bucket": {
                     "type": "string",
-                    "description": '时间桶大小，如 "1m"、"5m"、"1h"。',
-                    "default": "5m",
+                    "description": '时间桶大小，如 "1m"、"5m"、"1h"；不传则按 time_range 自动选择。',
                 },
                 "horizon": {
                     "type": "integer",
@@ -701,14 +718,12 @@ PREDICTIVE_ANALYSIS_TOOLS: list[ToolDefinition] = [
                 "query": {"type": "string", "description": '搜索查询语句，默认 "*"。', "default": "*"},
                 "time_range": {
                     "type": "string",
-                    "description": '历史数据时间范围，例如 "now-24h,now"。',
+                    "description": '历史数据时间范围 "开始,结束"。相对如 "now-24h,now"；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。',
                     "default": "now-24h,now",
                 },
-                "index_name": {"type": "string", "description": "索引名称。", "default": "yotta"},
                 "bucket": {
                     "type": "string",
-                    "description": '时间桶大小，如 "1m"、"5m"、"1h"。',
-                    "default": "5m",
+                    "description": '时间桶大小，如 "1m"、"5m"、"1h"；不传则按 time_range 自动选择。',
                 },
                 "method": {
                     "type": "string",
@@ -752,7 +767,7 @@ PREDICTIVE_ANALYSIS_TOOLS: list[ToolDefinition] = [
 
 
 SEARCH_TOOLS: list[ToolDefinition] = with_output_controls(
-    with_shared_resource_hint(
+    with_analysis_guidance(with_shared_resource_hint(
         BASIC_LOG_TOOLS + STATISTICAL_ANALYSIS_TOOLS + INTELLIGENT_ANALYSIS_TOOLS + PREDICTIVE_ANALYSIS_TOOLS
-    )
+    ))
 )

@@ -9,12 +9,31 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from .analysis_constants import (
+    choose_time_bucket,
+    get_analysis_constants,
+    resolve_moving_average_window,
+    z_value_for_confidence,
+)
 from .types import ApiResponse
+from .concurrency import ANALYSIS_MAX_CONCURRENCY
 
 RequestJson = Callable[..., Awaitable[ApiResponse[dict[str, Any]]]]
 
 _DURATION_RE = re.compile(r"^([+-])?(\d+)([smhdw])$")
 _NUMBER_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+
+
+def _format_float(value: Any) -> str:
+    """按 ``str(float)`` 语义渲染数字（整数值补 ``.0``）。
+
+    异常原因文本由 TS/Python 两端各自拼接，若数值格式化不一致会产生肉眼可见的
+    输出漂移，因此统一走这里。TypeScript 侧对应 ``statistics.formatPythonFloat``。
+    """
+    try:
+        return str(float(value))
+    except (TypeError, ValueError):
+        return str(value)
 
 
 class LogToolsBusinessService:
@@ -26,7 +45,6 @@ class LogToolsBusinessService:
         *,
         query: str,
         time_range: str,
-        index_name: str = "yotta",
         pattern_options: dict[str, Any] | None = None,
     ) -> ApiResponse[dict[str, Any]]:
         options = pattern_options or {}
@@ -35,7 +53,6 @@ class LogToolsBusinessService:
             params={
                 "query": query,
                 "time_range": time_range,
-                "index_name": index_name,
                 "mask_url": True,
                 "initial_dist": str(options.get("initial_dist", "0.01")),
                 "alpha": str(options.get("alpha", "1.8")),
@@ -58,11 +75,14 @@ class LogToolsBusinessService:
         *,
         sid: str,
         max_retries: int = 10,
-        retry_interval_ms: int = 5000,
+        retry_interval_ms: int = 1000,
+        deadline_ms: int = 20000,
     ) -> ApiResponse[dict[str, Any]]:
         last_response: ApiResponse[dict[str, Any]] | None = None
         retries = max(1, max_retries)
-        wait_seconds = max(0, retry_interval_ms) / 1000
+        deadline_seconds = max(1000, deadline_ms) / 1000
+        started_at = asyncio.get_running_loop().time()
+        initial_delay = max(500, retry_interval_ms) / 1000
 
         for attempt in range(retries):
             response = await self._request_json(
@@ -84,7 +104,8 @@ class LogToolsBusinessService:
                         "sid": data.get("sid") or sid,
                         "job_status": data.get("job_status"),
                         "total_hits": self._coerce_int(
-                            self._dig(data, ["result", "total_hits"]),
+                            self._dig(data, ["tree_layer", "total_hits"])
+                            or self._dig(data, ["result", "total_hits"]),
                             default=0,
                             minimum=0,
                         ),
@@ -93,27 +114,36 @@ class LogToolsBusinessService:
                     message="日志聚类结果获取成功" if job_status != "FAILED" else "日志聚类任务失败",
                 )
 
-            if attempt < retries - 1 and wait_seconds > 0:
-                await asyncio.sleep(wait_seconds)
+            elapsed = asyncio.get_running_loop().time() - started_at
+            if attempt < retries - 1 and elapsed < deadline_seconds:
+                delay = min(initial_delay * (2**attempt), 8.0, deadline_seconds - elapsed)
+                if delay > 0:
+                    await asyncio.sleep(delay)
 
-        if last_response is not None and last_response.data is not None:
-            data = last_response.data
-            return ApiResponse(
-                status=last_response.status,
-                error="聚类任务未完成",
-                error_code="LOG_REDUCE_TIMEOUT",
-                suggestion="请增大 max_retries 或 retry_interval 后重试。",
-                retryable=True,
-                details={"sid": sid, "job_status": data.get("job_status")},
-                message="在指定重试次数内未拿到聚类完成结果",
-            )
-
+        # 任务仍在执行不是失败：上游聚类可能需要数分钟，返回可继续轮询的进度结果。
+        data = last_response.data if last_response is not None and last_response.data is not None else {}
+        job_status_value = str(data.get("job_status") or "RUNNING")
+        total_hits = self._coerce_int(
+            self._dig(data, ["tree_layer", "total_hits"]) or self._dig(data, ["result", "total_hits"]),
+            default=0,
+            minimum=0,
+        )
         return ApiResponse(
-            error="聚类任务未完成",
-            error_code="LOG_REDUCE_TIMEOUT",
-            suggestion="请增大 max_retries 或 retry_interval 后重试。",
-            retryable=True,
-            message="在指定重试次数内未拿到聚类完成结果",
+            status=last_response.status if last_response is not None else None,
+            data={
+                "sid": sid,
+                "job_status": job_status_value,
+                "in_progress": True,
+                "total_hits": total_hits,
+                "result": [],
+                "deadline_ms": max(1000, deadline_ms),
+                "retry_after_ms": 2000,
+                "message": (
+                    f"聚类任务仍在执行（job_status={job_status_value}）。"
+                    f"请稍后使用 sid={sid} 再次调用 log_reduce_preview。"
+                ),
+            },
+            message="日志聚类任务尚未完成，已返回可继续查询的任务信息",
         )
 
     def analyze_pattern_results(
@@ -182,7 +212,6 @@ class LogToolsBusinessService:
         *,
         query: str,
         time_range: str,
-        index_name: str = "yotta",
         bucket: str | None = None,
         metric_field: str | None = None,
         limit_peaks: int = 3,
@@ -190,7 +219,6 @@ class LogToolsBusinessService:
         response = await self._timechart_query(
             query=query,
             time_range=time_range,
-            index_name=index_name,
             bucket=bucket,
             metric_field=metric_field,
         )
@@ -258,7 +286,6 @@ class LogToolsBusinessService:
         *,
         query: str,
         time_range: str,
-        index_name: str = "yotta",
         bucket: str | None = None,
         metric_field: str | None = None,
         method: str = "zscore",
@@ -268,7 +295,6 @@ class LogToolsBusinessService:
         response = await self._timechart_query(
             query=query,
             time_range=time_range,
-            index_name=index_name,
             bucket=bucket,
             metric_field=metric_field,
         )
@@ -332,7 +358,6 @@ class LogToolsBusinessService:
         query: str,
         time_range_a: str,
         time_range_b: str,
-        index_name: str = "yotta",
         bucket: str | None = None,
         compare_fields: list[str] | None = None,
         topk: int = 10,
@@ -342,14 +367,12 @@ class LogToolsBusinessService:
             self._timechart_query(
                 query=query,
                 time_range=time_range_a,
-                index_name=index_name,
                 bucket=bucket,
                 metric_field=metric_field,
             ),
             self._timechart_query(
                 query=query,
                 time_range=time_range_b,
-                index_name=index_name,
                 bucket=bucket,
                 metric_field=metric_field,
             ),
@@ -365,7 +388,6 @@ class LogToolsBusinessService:
             query=query,
             time_range_a=time_range_a,
             time_range_b=time_range_b,
-            index_name=index_name,
             compare_fields=compare_fields or [],
             topk=topk,
             status=max(response_a.status or 200, response_b.status or 200),
@@ -380,7 +402,6 @@ class LogToolsBusinessService:
         query: str = "*",
         time_range_a: str | None = None,
         time_range_b: str | None = None,
-        index_name: str = "yotta",
         compare_fields: list[str] | None = None,
         topk: int = 10,
         status: int | None = 200,
@@ -399,7 +420,6 @@ class LogToolsBusinessService:
                 query=query,
                 time_range_a=time_range_a or "",
                 time_range_b=time_range_b or "",
-                index_name=index_name,
                 fields=compare_fields,
                 topk=max(1, topk),
             )
@@ -425,7 +445,6 @@ class LogToolsBusinessService:
         *,
         query: str,
         time_range: str,
-        index_name: str = "yotta",
         fields: list[str] | None = None,
         mode: str = "auto",
         bucket: str | None = None,
@@ -445,7 +464,6 @@ class LogToolsBusinessService:
             sample_response = await self._search_rows(
                 query=query,
                 time_range=time_range,
-                index_name=index_name,
                 size=max(1, sample_size),
                 fields=target_fields,
             )
@@ -468,7 +486,6 @@ class LogToolsBusinessService:
             return await self._execute_lagged_pearson(
                 query=query,
                 time_range=time_range,
-                index_name=index_name,
                 fields=target_fields,
                 field_types=field_types,
                 requested_mode=mode,
@@ -496,7 +513,6 @@ class LogToolsBusinessService:
         query: str,
         anomaly_window: str,
         baseline_window: str,
-        index_name: str = "yotta",
         candidate_fields: list[str] | None = None,
         significance_threshold: float = 0.1,
         topk: int = 5,
@@ -505,13 +521,13 @@ class LogToolsBusinessService:
         slice_max_depth: int = 2,
         min_slice_support: float = 0.05,
         min_slice_lift: float = 2,
+        max_candidates: int = 6,
         input_rows: list[dict[str, Any]] | None = None,
     ) -> ApiResponse[dict[str, Any]]:
         anomaly_rows = [row for row in (input_rows or []) if isinstance(row, dict)]
         baseline_sample_response = await self._search_rows(
             query=query,
             time_range=baseline_window,
-            index_name=index_name,
             size=max(1, sample_size),
         )
         if baseline_sample_response.error or baseline_sample_response.data is None:
@@ -522,7 +538,6 @@ class LogToolsBusinessService:
             anomaly_sample_response = await self._search_rows(
                 query=query,
                 time_range=anomaly_window,
-                index_name=index_name,
                 size=max(1, sample_size),
             )
             if anomaly_sample_response.error or anomaly_sample_response.data is None:
@@ -531,28 +546,27 @@ class LogToolsBusinessService:
 
         available_anomaly_fields = self._extract_row_fields(anomaly_rows)
         available_baseline_fields = self._extract_row_fields(baseline_rows)
-        fields_to_analyze = [field for field in (candidate_fields or []) if field]
+        fields_to_analyze = [field for field in (candidate_fields or []) if field and self._is_root_cause_field_eligible(field)]
         if not fields_to_analyze:
             fields_to_analyze = self._select_root_cause_fields(
                 baseline_fields=available_baseline_fields,
                 anomaly_fields=available_anomaly_fields,
-                limit=max(topk * 2, 6),
+                limit=min(max(1, max_candidates), max(4, topk)),
             )
+        # 深度分析最多检查 6 个字段；用户显式传入的候选字段也受同一上限约束。
+        fields_to_analyze = list(dict.fromkeys(fields_to_analyze))[: min(6, max(1, max_candidates))]
 
-        distribution_drift: list[dict[str, Any]] = []
-        for field in fields_to_analyze:
+        async def analyze_field(field: str) -> dict[str, Any] | None:
             baseline_counts, anomaly_counts = await asyncio.gather(
                 self._get_field_distribution(
                     query=query,
                     time_range=baseline_window,
-                    index_name=index_name,
                     field=field,
                     limit=field_value_limit,
                 ),
                 self._get_field_distribution(
                     query=query,
                     time_range=anomaly_window,
-                    index_name=index_name,
                     field=field,
                     limit=field_value_limit,
                 ),
@@ -563,17 +577,26 @@ class LogToolsBusinessService:
                 topk=max(1, min(field_value_limit, 10)),
             )
             if drift is None or drift["drift_score"] < significance_threshold:
-                continue
+                return None
             drift["field"] = field
             drift["hypothesis"] = self._generate_distribution_hypothesis(field, drift["changed_values"])
-            distribution_drift.append(drift)
+            return drift
+
+        distribution_results: list[dict[str, Any] | None] = [None] * len(fields_to_analyze)
+        semaphore = asyncio.Semaphore(ANALYSIS_MAX_CONCURRENCY)
+
+        async def run_field(index: int, field: str) -> None:
+            async with semaphore:
+                distribution_results[index] = await analyze_field(field)
+
+        await asyncio.gather(*(run_field(index, field) for index, field in enumerate(fields_to_analyze)))
+        distribution_drift = [item for item in distribution_results if item is not None]
         distribution_drift.sort(key=lambda item: item["drift_score"], reverse=True)
 
         suspicious_slices = await self._mine_suspicious_slices(
             query=query,
             anomaly_window=anomaly_window,
             baseline_window=baseline_window,
-            index_name=index_name,
             fields=fields_to_analyze,
             anomaly_rows=anomaly_rows,
             baseline_rows=baseline_rows,
@@ -585,13 +608,18 @@ class LogToolsBusinessService:
         )
 
         anomaly_total, baseline_total = await asyncio.gather(
-            self._get_exact_query_count(query=query, time_range=anomaly_window, index_name=index_name),
-            self._get_exact_query_count(query=query, time_range=baseline_window, index_name=index_name),
+            self._get_exact_query_count(query=query, time_range=anomaly_window),
+            self._get_exact_query_count(query=query, time_range=baseline_window),
         )
         return ApiResponse(
             status=200,
             data={
                 "analyzed_fields": fields_to_analyze,
+                "sample_based": True,
+                "query_budget": {
+                    "candidate_fields": len(fields_to_analyze),
+                    "max_exact_slices": min(5, max(3, topk)),
+                },
                 "distribution_drift": distribution_drift[: max(1, topk)],
                 "suspicious_slices": suspicious_slices[: max(1, topk)],
                 "suggested_queries": self._generate_root_cause_queries(
@@ -615,7 +643,6 @@ class LogToolsBusinessService:
         *,
         query: str,
         time_range: str,
-        index_name: str = "yotta",
         bucket: str | None = None,
         horizon: int = 12,
         method: str = "linear_regression",
@@ -627,7 +654,6 @@ class LogToolsBusinessService:
         response = await self._timechart_query(
             query=query,
             time_range=time_range,
-            index_name=index_name,
             bucket=bucket,
             metric_field=metric_field,
         )
@@ -661,7 +687,7 @@ class LogToolsBusinessService:
             return ApiResponse(error="无数据", message="未找到符合条件的时间序列数据")
 
         values = [item["value"] for item in series]
-        resolved_horizon = max(1, horizon)
+        resolved_horizon = max(1, int(horizon))
         if method == "moving_average":
             ma = self._simple_moving_average(values, max(1, window))
             result = {
@@ -695,7 +721,6 @@ class LogToolsBusinessService:
         *,
         query: str,
         time_range: str,
-        index_name: str = "yotta",
         bucket: str | None = None,
         method: str = "prediction_band",
         threshold: float = 3.0,
@@ -707,7 +732,6 @@ class LogToolsBusinessService:
         response = await self._timechart_query(
             query=query,
             time_range=time_range,
-            index_name=index_name,
             bucket=bucket,
             metric_field=metric_field,
         )
@@ -743,7 +767,7 @@ class LogToolsBusinessService:
         values = [item["value"] for item in series]
         anomalies: list[dict[str, Any]] = []
         resolved_alert_on = alert_on if alert_on in {"upper", "lower", "both"} else "both"
-        resolved_horizon = max(1, min(forecast_horizon, len(values)))
+        resolved_horizon = max(1, min(int(forecast_horizon), len(values)))
 
         if method == "prediction_band":
             forecast = self._linear_trend_forecast(values, resolved_horizon, 0.95)
@@ -787,14 +811,15 @@ class LogToolsBusinessService:
                 )
             ]
 
-        alert_triggered = len(anomalies) >= max(1, min_anomaly_points)
+        alert_triggered = len(anomalies) >= max(1, int(min_anomaly_points))
         return ApiResponse(
             status=status,
             data={
                 "alert_triggered": alert_triggered,
                 "anomaly_count": len(anomalies),
                 "min_anomaly_points": min_anomaly_points,
-                "alert_reasons": [item["reason"] for item in anomalies[:5]],
+                # 仅在告警真正触发时返回原因，否则"未告警 + 有原因"是自相矛盾的
+                "alert_reasons": [item["reason"] for item in anomalies[:5]] if alert_triggered else [],
                 "anomalies": [
                     {
                         "index": item["index"],
@@ -820,7 +845,6 @@ class LogToolsBusinessService:
         *,
         query: str,
         time_range: str,
-        index_name: str,
         bucket: str | None,
         metric_field: str | None,
     ) -> ApiResponse[dict[str, Any]]:
@@ -837,7 +861,6 @@ class LogToolsBusinessService:
             params={
                 "query": executed_query,
                 "time_range": time_range,
-                "index_name": index_name,
                 "page": 0,
                 "size": 100,
             },
@@ -863,7 +886,6 @@ class LogToolsBusinessService:
         *,
         query: str,
         time_range: str,
-        index_name: str,
         size: int,
         fields: list[str] | None = None,
     ) -> ApiResponse[dict[str, Any]]:
@@ -872,7 +894,6 @@ class LogToolsBusinessService:
             params={
                 "query": query,
                 "time_range": time_range,
-                "index_name": index_name,
                 "page": 0,
                 "size": size,
             },
@@ -900,19 +921,30 @@ class LogToolsBusinessService:
             message="日志搜索成功",
         )
 
+    async def execute_data_overview(
+        self, *, query: str, time_range: str
+    ) -> ApiResponse[dict[str, Any]]:
+        response = await self._search_rows(query=query, time_range=time_range, size=1)
+        if response.error or response.data is None:
+            return response
+        total = self._coerce_int(response.data.get("total"), default=0, minimum=0)
+        return ApiResponse(
+            status=response.status,
+            data={"total": total, "count": total, "query": query, "time_range": time_range},
+            message="数据概览获取成功",
+        )
+
     async def _list_fields(
         self,
         *,
         query: str,
         time_range: str,
-        index_name: str,
     ) -> ApiResponse[dict[str, Any]]:
         response = await self._request_json(
             "/api/v3/search/sheets/",
             params={
                 "query": query,
                 "time_range": time_range,
-                "index_name": index_name,
                 "page": 0,
                 "size": 0,
                 "fields": True,
@@ -942,7 +974,6 @@ class LogToolsBusinessService:
         *,
         query: str,
         time_range: str,
-        index_name: str,
         field: str,
         limit: int,
     ) -> dict[str, int]:
@@ -952,7 +983,6 @@ class LogToolsBusinessService:
             params={
                 "query": field_query,
                 "time_range": time_range,
-                "index_name": index_name,
                 "page": 0,
                 "size": max(1, limit),
                 "fields": True,
@@ -977,40 +1007,35 @@ class LogToolsBusinessService:
         query: str,
         time_range_a: str,
         time_range_b: str,
-        index_name: str,
         fields: list[str],
         topk: int,
     ) -> list[dict[str, Any]]:
-        differences: list[dict[str, Any]] = []
-        for field in fields:
-            counts_a, counts_b = await asyncio.gather(
-                self._get_field_distribution(
-                    query=query,
-                    time_range=time_range_a,
-                    index_name=index_name,
-                    field=field,
-                    limit=max(20, topk),
-                ),
-                self._get_field_distribution(
-                    query=query,
-                    time_range=time_range_b,
-                    index_name=index_name,
-                    field=field,
-                    limit=max(20, topk),
-                ),
-            )
-            for item in self._calculate_distribution_differences(counts_a, counts_b, topk):
-                differences.append(
-                    {
-                        "field": field,
-                        "value": item["value"],
-                        "count_a": item["baseline_count"],
-                        "count_b": item["anomaly_count"],
-                        "change": item["change_ratio"],
-                        "jsd": item["jsd"],
-                    }
-                )
+        semaphore = asyncio.Semaphore(ANALYSIS_MAX_CONCURRENCY)
 
+        async def compare_field(field: str) -> list[dict[str, Any]]:
+            async with semaphore:
+                counts_a, counts_b = await asyncio.gather(
+                    self._get_field_distribution(
+                        query=query, time_range=time_range_a, field=field, limit=max(20, topk)
+                    ),
+                    self._get_field_distribution(
+                        query=query, time_range=time_range_b, field=field, limit=max(20, topk)
+                    ),
+                )
+            return [
+                {
+                    "field": field,
+                    "value": item["value"],
+                    "count_a": item["baseline_count"],
+                    "count_b": item["anomaly_count"],
+                    "change": item["change_ratio"],
+                    "jsd": item["jsd"],
+                }
+                for item in self._calculate_distribution_differences(counts_a, counts_b, topk)
+            ]
+
+        field_results = await asyncio.gather(*(compare_field(field) for field in fields))
+        differences = [item for result in field_results for item in result]
         differences.sort(key=lambda item: item["jsd"], reverse=True)
         return differences[: max(1, topk)]
 
@@ -1019,7 +1044,6 @@ class LogToolsBusinessService:
         *,
         query: str,
         time_range: str,
-        index_name: str,
         fields: list[str],
         field_types: list[dict[str, Any]],
         requested_mode: str,
@@ -1033,7 +1057,6 @@ class LogToolsBusinessService:
                 self._timechart_query(
                     query=query,
                     time_range=time_range,
-                    index_name=index_name,
                     bucket=bucket,
                     metric_field=field,
                 )
@@ -1170,7 +1193,6 @@ class LogToolsBusinessService:
         query: str,
         anomaly_window: str,
         baseline_window: str,
-        index_name: str,
         fields: list[str],
         anomaly_rows: list[dict[str, Any]],
         baseline_rows: list[dict[str, Any]],
@@ -1208,8 +1230,8 @@ class LogToolsBusinessService:
             return []
 
         anomaly_total, baseline_total = await asyncio.gather(
-            self._get_exact_query_count(query=query, time_range=anomaly_window, index_name=index_name),
-            self._get_exact_query_count(query=query, time_range=baseline_window, index_name=index_name),
+            self._get_exact_query_count(query=query, time_range=anomaly_window),
+            self._get_exact_query_count(query=query, time_range=baseline_window),
         )
         if anomaly_total <= 0 or baseline_total <= 0:
             return []
@@ -1231,22 +1253,23 @@ class LogToolsBusinessService:
                 )
 
         exact_slices: list[dict[str, Any]] = []
-        for candidate in sorted(approximate_candidates, key=lambda item: item["score"], reverse=True)[
-            : max(10, topk * 3)
-        ]:
+        exact_candidates = sorted(approximate_candidates, key=lambda item: item["score"], reverse=True)[
+            : min(5, max(3, topk))
+        ]
+
+        async def verify_candidate(candidate: dict[str, Any]) -> dict[str, Any] | None:
             terms = candidate["terms"]
             slice_query = self._build_slice_query(query, terms)
             exact_anomaly, exact_baseline = await asyncio.gather(
-                self._get_exact_query_count(query=slice_query, time_range=anomaly_window, index_name=index_name),
-                self._get_exact_query_count(query=slice_query, time_range=baseline_window, index_name=index_name),
+                self._get_exact_query_count(query=slice_query, time_range=anomaly_window),
+                self._get_exact_query_count(query=slice_query, time_range=baseline_window),
             )
             anomaly_support = exact_anomaly / anomaly_total
             baseline_support = exact_baseline / baseline_total
             lift = self._calculate_lift(anomaly_support, baseline_support, baseline_total)
             if anomaly_support < min_slice_support or lift < min_slice_lift:
-                continue
-            exact_slices.append(
-                {
+                return None
+            return {
                     "slice": {term["field"]: term["value"] for term in terms},
                     "slice_terms": [f'{term["field"]}={term["value"]}' for term in terms],
                     "depth": len(terms),
@@ -1258,20 +1281,28 @@ class LogToolsBusinessService:
                     "score": self._calculate_slice_score(anomaly_support, lift, len(terms)),
                     "query": slice_query,
                 }
-            )
+
+        exact_results: list[dict[str, Any] | None] = [None] * len(exact_candidates)
+        semaphore = asyncio.Semaphore(ANALYSIS_MAX_CONCURRENCY)
+
+        async def run_candidate(index: int, candidate: dict[str, Any]) -> None:
+            async with semaphore:
+                exact_results[index] = await verify_candidate(candidate)
+
+        await asyncio.gather(*(run_candidate(index, candidate) for index, candidate in enumerate(exact_candidates)))
+        exact_slices = [item for item in exact_results if item is not None]
 
         unique: dict[str, dict[str, Any]] = {}
         for item in exact_slices:
             unique.setdefault(item["query"], item)
         return sorted(unique.values(), key=lambda item: item["score"], reverse=True)[: max(1, topk)]
 
-    async def _get_exact_query_count(self, *, query: str, time_range: str, index_name: str) -> int:
+    async def _get_exact_query_count(self, *, query: str, time_range: str) -> int:
         response = await self._request_json(
             "/api/v3/search/sheets/",
             params={
                 "query": f"{query} | stats count() as count",
                 "time_range": time_range,
-                "index_name": index_name,
                 "page": 0,
                 "size": 1,
             },
@@ -1350,14 +1381,12 @@ class LogToolsBusinessService:
 
     def _extract_log_reduce_patterns(self, data: dict[str, Any]) -> list[dict[str, Any]]:
         result_body = self._dig(data, ["result", "body"])
-        if isinstance(result_body, list):
-            return [item for item in result_body if isinstance(item, dict)]
         clusters = self._dig(data, ["tree_layer", "clusters"])
-        if isinstance(clusters, list):
-            return [item for item in clusters if isinstance(item, dict)]
         direct = data.get("result")
-        if isinstance(direct, list):
-            return [item for item in direct if isinstance(item, dict)]
+        # 上游 RUNNING 时也可能给出空的 body / clusters，优先返回非空的一份。
+        for candidate in (result_body, clusters, direct):
+            if isinstance(candidate, list) and candidate:
+                return [item for item in candidate if isinstance(item, dict)]
         return []
 
     def _strip_cluster_raw_fields(self, patterns: list[dict[str, Any]]) -> None:
@@ -1674,10 +1703,18 @@ class LogToolsBusinessService:
         ranked = [
             item
             for item in baseline_fields
-            if item["name"] in anomaly_names and not item["name"].startswith("_")
+            if item["name"] in anomaly_names and self._is_root_cause_field_eligible(item["name"])
         ]
         ranked.sort(key=lambda item: item.get("sample_count", 0), reverse=True)
         return [item["name"] for item in ranked[: max(1, limit)]]
+
+    @staticmethod
+    def _is_root_cause_field_eligible(name: str) -> bool:
+        normalized = str(name or "").strip().lower()
+        if not normalized or normalized.startswith("_"):
+            return False
+        blocked = ("trace", "span", "session", "request", "correlation", "url", "uri", "raw", "message", "body", "payload", "stack")
+        return not any(token in normalized for token in blocked)
 
     def _analyze_field_distribution_drift(
         self,
@@ -1925,20 +1962,9 @@ class LogToolsBusinessService:
         return parsed
 
     def _choose_bucket(self, duration_ms: int) -> tuple[str, int]:
-        minute = 60 * 1000
-        hour = 60 * minute
-        day = 24 * hour
-        if duration_ms <= 30 * minute:
-            return ("1m", 60)
-        if duration_ms <= 6 * hour:
-            return ("5m", 300)
-        if duration_ms <= day:
-            return ("15m", 900)
-        if duration_ms <= 7 * day:
-            return ("1h", 3600)
-        if duration_ms <= 30 * day:
-            return ("6h", 21600)
-        return ("1d", 86400)
+        # 档位表来自 config/analysis-constants.yaml，与 TypeScript 侧共用同一份定义，
+        # 避免两端在相同时间窗下选出不同粒度。
+        return choose_time_bucket(duration_ms)
 
     def _mean(self, values: list[float]) -> float:
         if not values:
@@ -1977,7 +2003,8 @@ class LogToolsBusinessService:
         return peaks[: max(1, limit)]
 
     def _detect_anomalies_zscore(self, values: list[float], threshold: float) -> list[dict[str, Any]]:
-        if len(values) < 2:
+        # 最小样本数来自共享常量，与 TypeScript 侧保持一致
+        if len(values) < get_analysis_constants().z_score_min_samples:
             return []
         mean_value = self._mean(values)
         std_value = self._stddev(values)
@@ -1992,7 +2019,7 @@ class LogToolsBusinessService:
                         "index": index,
                         "value": value,
                         "threshold": z_score,
-                        "reason": f"Z-score {z_score:.2f} 超过阈值 {threshold}",
+                        "reason": f"Z-score {z_score:.2f} 超过阈值 {_format_float(threshold)}",
                     }
                 )
         return anomalies
@@ -2044,7 +2071,7 @@ class LogToolsBusinessService:
     def _simple_moving_average(self, values: list[float], window: int) -> dict[str, Any]:
         if not values:
             return {"forecast": 0.0, "trend": "stable"}
-        resolved_window = min(max(1, window), len(values))
+        resolved_window = resolve_moving_average_window(window, len(values))
         recent = values[-resolved_window:]
         forecast = self._mean(recent)
         midpoint = max(1, len(recent) // 2)
@@ -2095,7 +2122,7 @@ class LogToolsBusinessService:
         predicted = [slope * index + intercept for index in range(len(values))]
         residuals = [actual - estimate for actual, estimate in zip(values, predicted, strict=False)]
         residual_std = self._stddev(residuals)
-        z_value = 1.96 if confidence >= 0.95 else 1.64 if confidence >= 0.9 else 1.28
+        z_value = z_value_for_confidence(confidence)
         margin = z_value * residual_std
         total_ss = sum((value - self._mean(values)) ** 2 for value in values)
         residual_ss = sum((actual - estimate) ** 2 for actual, estimate in zip(values, predicted, strict=False))

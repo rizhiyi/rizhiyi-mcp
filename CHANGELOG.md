@@ -1,5 +1,89 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- 工具注解修正并与 Python 端对齐：
+  - `data_overview` 补回只读：`data_` 前缀被移出只读集合后，该工具落入默认分支被标成 `readOnlyHint: false`，客户端会对最基础的概览查询要求确认。
+  - 写入工具按「破坏性 / 增量」拆分：`delete_*` / `remove_*` / `replace_*` / `update_*` 标 `destructiveHint: true` 且幂等；`create_*` / `add_*` / `clone_*` 改为 `destructiveHint: false`、`idempotentHint: false`（按 MCP 规范属 additive updates），不再对新建类操作弹破坏性确认。
+  - 纯本地只读工具（`list_parserrule_references`、`get_alert_category_reference`、`select_module`、`select_api_from_module`）`openWorldHint` 改为 `false`。
+  - Python HTTP 实现此前完全不下发 annotations：新增 `python/rizhiyi_mcp/tool_annotations.py`，与 TS 共用同一套分类规则，并在 `tools/list` 中返回。
+  - `npm run test:tool-annotations` 增加默认分支回归护栏（`allTools` 中仅 `testrun_alert` 允许落入默认分支）并覆盖 manage-server 的 3 个工具；Python 新增 `tests/test_tool_annotations.py` 与网关 `tools/list` 注解断言。
+- `data_overview` 移除 `metric_field`、`percentiles` 两个入参：它们从未真正生效，概览工具只回答「这个时间窗内有多少数据」，数值字段的分布与百分位请改用统计分析类工具。
+
+### Fixed
+
+- `log_reduce_preview` 不再「必然失败」：
+  - 轮询默认 deadline 原为 30s，与外层统一工具执行超时（`UPSTREAM_TIMEOUT_SECONDS`，默认 30s）完全相等，外层 `withTimeout` 总是先触发，调用方只能拿到不含 `sid` 的 `SPL_EXECUTION_TIMEOUT`，无法继续轮询。现在默认 deadline 收敛到 20s，并按实际执行超时预留 3s 收尾（用户传入更大的 `deadline_ms` 也会被同样收敛），保证工具能自行返回进度结果。
+  - 任务未完成不再作为 error 返回：改为 `in_progress=true`、`job_status`、`sid`、`retry_after_ms` 的进度结果，模型可继续用同一 `sid` 轮询，而不是把它当成失败终止。
+  - 上游在任务 `RUNNING` 时也会返回空的 `tree_layer.clusters`，此前被当作「已完成」，导致聚类预览直接返回 0 条模式。现在空数组不再视为完成，只有 `COMPLETED`/`FAILED` 或存在实际模式时才返回。
+  - `total_hits` 改取 `tree_layer.total_hits`（5.8 的真实响应位置），并在上游未回传 `sid` 时回填请求中的 `sid`，避免后续轮询和共享资源元数据丢 sid。
+  - TypeScript 与 Python 两端同步修复，并新增 `log_reduce_preview` 回归测试（`npm run test:log-reduce`、`python -m pytest tests/test_log_tools_business.py`）。
+- `data_overview` 此前请求了上游并不存在的接口，任何调用都会因 404 失败；现改走与其他检索工具相同的日志检索接口，返回该时间窗内的日志总量。
+
+## 0.4.0
+
+> 本版本围绕「性能优化」主题展开。除新增 `get_triggered_alerts` 工具外，大量改动来自 Codex 的系统性审查与改进。
+>
+> 升级提示：所有 log-tools 工具的 `index_name` 入参已移除（见 Fixed）；TypeScript 独立 `openapi_server` 已废弃（见 Deprecated）；新增 4 个网关配置与 8 个分析类配置，未显式配置时全部使用安全默认值，无需改动现有部署。
+
+### Added
+
+- 新增 `get_triggered_alerts`：数据来自告警执行历史 `index=monitor appname:alert_record`，默认只看最近 24h 内真正触发的记录（`'issue_alert':true AND NOT 'is_recovery':true`），逐条返回六要素：告警名称、触发时间、实体、触发级别、触发值、事件描述。
+  - 实体优先取分组字段：当 `result.is_segmentation=true` 时，`result.segmentation_field` 是实体字段名、`result.segmentation_specify_value` 是实体字段值；否则按调用方传入的 `entity_fields` 匹配告警结果字段（默认 `["result.appname","result.ip"]`，可换成 `result.hostname` 等任意 `result.` 字段），再兜底解析 `result.result.complex_value`。实体落空时 `entity_candidates` 会带上分段字段名（如 `appname` / `json.DST_IP`）作为下钻提示。
+  - 入参全部可选（共 11 个）：不传 `alert_id` / `alert_name` 即全系统所有监控的最近告警，不需要传 `` 占位；`levels` 不传即全部级别；`time_range` 默认 `-24h,now`，并兼容 `now-24h,now` 与 epoch 毫秒写法。
+  - `alert_name` 默认精确匹配，支持 `` 通配（`交换机` 匹配前缀、`攻击` 匹配包含）。名称里的空格、斜杠、括号、引号等特殊字符由工具按日志易自身的转义规则自动转义，调用方无需处理；唯一限制是名称本身含字面星号时无法精确匹配，需改用日志检索工具。
+  - 查询完全由结构化参数拼装，不开放任意 SPL 注入。
+- HTTP 网关新增上游请求超时配置 `UPSTREAM_TIMEOUT_SECONDS`（默认 30 秒）。
+- HTTP 网关新增请求体大小上限 `MCP_HTTP_MAX_BODY_BYTES`（默认 4MB）；超限时返回 `413 REQUEST_BODY_TOO_LARGE`。
+- HTTP 网关新增 session 空闲回收与数量上限：`MCP_HTTP_SESSION_IDLE_TTL_SECONDS`（默认 1800）与 `MCP_HTTP_SESSION_MAX_COUNT`（默认 256）。两端记录 session 最近活跃时间并在每次请求命中时刷新；后台 GC 每 60 秒执行，优先级明确为先按空闲 TTL 清理、再按数量上限淘汰最旧 session，新 session 注册时也会立即做一次数量淘汰，避免两次 GC 之间无界增长。`GET /healthz` 新增 `session_count`。
+- log-tools 新增查询缓存，按 `timechart` / `overview` / `fields` / `field_values` / `sample_rows` / `exact_count` 分类设置 TTL（默认 30s / 30s / 60s / 30s / 15s / 15s），合并同 key 的并发请求，缓存键按上游身份（`username` + `Authorization`）隔离；TTL 由 `MCP_QUERY_CACHE__TTL_SECONDS` 调整，`MCP_QUERY_CACHE_LOGGING=true` 打开调试日志。
+- log-tools 新增受控并发开关 `MCP_ANALYSIS_MAX_CONCURRENCY`（默认 4、上限 8）：字段分布漂移、可疑切片精确验证、`period_compare` 字段对比改为受控并发，不再串行等待。
+- log-tools 的 server instructions，重写为「意图路由 / 默认执行策略 / 分析深度 / 停止条件 / 结果交付」六节；各工具描述追加 `analysisGuidance`，显式约束模型不要为求「完整」而调用全部分析工具。
+- `root_cause_suggestions` 新增 `max_candidates`（默认与上限均为 6）：用户显式传入的 `candidate_fields` 同样受限，避免单次根因分析打出几十个字段的无效上游查询。
+- `log_reduce_preview` 轮询新增 deadline 模式：新增 `deadline_ms`（默认 30s）与指数退避（首次 1s、上限 8s）；超时后返回 `sid` 与 `job_status` 供后续继续查询，不再无限轮询。
+
+### Changed
+
+- 大结果共享存储的过期判定改走文件名快路径：文件名统一为 `<expiresAtEpochMilliseconds>-<handle>.json`，只比对文件名即可判定过期。
+- `root_cause_suggestions` 的字段推断改用 `log_search_sheet` 样例行（不再全量 `list_fields`），响应新增 `sample_based` 与 `query_budget` 明确该结论来自采样而非全量字段表；候选字段自动过滤 `trace` / `span` / `session` / `url` / `message` 等高基数噪声字段，可疑切片的精确验证从 `max(10, topk3)` 收敛到 3~5 个候选。
+- 共享资源复用前校验 `result_kind`：类型不匹配时返回 `RESOURCE_KIND_MISMATCH` 并说明实际类型、期望类型与修正建议，不再退化成误导性的「未找到数据」；`read_shared_result` / `listSharedResults` 改为按 `route_name` 隔离，跨 route 访问按不存在处理。资源响应补上 `source_query` / `time_range`，资源描述带上类型、工具与摘要。
+- SSE 解析两端统一为宽松容错语义：TS 抽出可测试的纯解析器 `SseParser`，把行缓冲 / 当前事件名 / 当前 data 行提升为实例字段使解析状态跨分片保持，仅在空行与流结束时产出事件（删除「分片末无条件 flush」）；同时处理 `\r\n` 与 `\n` 两种换行（含切在 `\r` 与 `\n` 之间）。Python 侧 `_parse_sse_block` 由返回单个事件改为返回列表，补上「新的 `event:` 行即产出上一个 pending 事件」的隐式事件边界与 EOF flush，并保持孤儿 `data` 行干净丢弃。
+- 工具注解改为显式覆盖表优先：新增按工具名 keyed 的 `TOOL_ANNOTATION_OVERRIDES`，命名前缀推断降为兜底。`chat_spl` / `preview_alert` / `generate_parserrule_draft` 显式标为只读；`testrun_alert` 标为非只读且非破坏（会真实发通知）；`replace_pipeline_groups` / `gencode_callapi` 标为破坏性写入。同时把语义过宽的 `generate_` 与 `data_` 移出只读前缀，避免未来出现写盘的同前缀工具被误标。
+- 使用日志写入不再每次做两次全目录扫描：文件清单按「目录 mtime」缓存失效（外部进程新建/删除文件会改变目录 mtime 从而被及时发现，同一文件追加不改变目录 mtime，故稳态写入零 `readdir` + 零 `stat`），追加后同步更新缓存中的文件大小以免快路径按过期大小突破 `rotateBytes`；`active` 缓存检查提前到目录扫描之前；清理降频为「存在超额文件时立即清理，否则最多每 50 次写入或每 60s 一次」以保住 `keepFiles` 语义。保留「先写盘再返回」以保证崩溃时不丢审计日志。
+- openapi 工具定义改为进程级缓存：消除每个 HTTP session 重解析约 4 万行 `Api_5.3_schema.yaml` 的开销。
+
+### Deprecated
+
+- TypeScript 独立 `openapi_server` 标记废弃：`openapi2mcptools` 0.0.3 对约 17 处请求体属性产出了布尔型 `required`（JSON Schema 要求数组），导致注册工具时必抛 `TypeError: boolean true is not iterable`（`ts/src/mcp-tool-helpers.ts`）。已从 `mcp-stdio.json.example`、`mcp-http.json.example` 与 README 的 server 列表中移除；TypeScript 侧请改用 Python HTTP 版的 `openapi` 路由。
+
+### Fixed
+
+- Basic 认证不再注入 `username` query 参数：此前对所有认证方式都从凭据里拆出 `username` 并附加到请求 URL 上，遇到直接拒绝该参数的日志易版本（Http Basic 部署，返回 `4104 Parameters 中不支持传入 username`）会导致所有请求失败。现在只有 `apikey` 认证才派生 `username`（这类部署确实要求把用户名作为 query 参数传入），Basic 认证的身份改从 `Authorization` 头解析结果里读取；显式配置的 `LOGEASE_USERNAME` 仍然优先。
+- 移除全部 log-tools 工具的 `index_name` 入参：此前把 `datasets` 当成 `index_name` 传了下去，而上游 API 根本不支持 `index_name`，日志易 5.8 起安全加固会严格校验传参。
+- 补齐 `data_overview` 工具的定义与实现：此前 TS 侧注册了 handler 却没有对应的 `ToolDefinition`。
+- 限流改为「先判断后计数」：被拒绝的调用不再占用配额。
+- SPL 护栏在 stdio 方式下实际生效：此前 stdio 启动的 server 缺少 `routeName`，导致护栏的按路由配置完全不生效。
+- 损坏的共享结果文件不再拖垮整个存储：`safeReadEnvelope` 由「只捕获 ENOENT」改为不存在 / 权限 / 解析失败 / envelope 结构校验失败一律返回空而不抛异常，并把坏文件移入 `storeDir/corrupt/` 隔离（隔离失败仅记日志），避免每次扫描重复报错。
+- TS SSE 客户端跨分片丢数据：解析器把「当前事件名 / 当前 data 行」声明在 `res.on('data')` 回调内部并在每个网络分片后无条件 flush，而 SSE 规范中事件由空行界定、分片边界与事件边界无关——分片 1 末尾的不完整 `data` 会提前产出一个事件并清空状态，分片 2 剩余的 `data` 行因状态已清空被静默丢弃。表现为 `chat_spl` 的 `deep_think` 进度事件丢失、`send_spl` 输出缺失，最终莫名 `NO_SPL_GENERATED`。同时修掉两个同类缺陷：EOF 时行缓冲中未以换行结尾的残余行被丢弃、TS 侧 `currentDataLines` 在无事件名的空行处跨空行残留。
+- TS / Python 双实现行为漂移系统性收敛（统一到 `config/analysis-constants.yaml` 单一常量源）：
+  - 自动时间桶档位 TS 12 档 / Python 6 档 → 统一 12 档；
+  - Z-score 最小样本 TS ≥3 / Python ≥2 → 统一 ≥3；
+  - 置信区间 z 值 TS 固定 1.96 / Python 按 `confidence` 取值 → 统一按档位取值；
+  - 滑动平均 `window > len` 时 TS 返回 0 / Python 收敛到 `len` → 统一收敛到 `len`；
+  - `trend_summary` 输出的 `peaks` / `anomalies` 是否含 `timestamp` → 统一含；
+  - `changeRate` 在 `values[0] == 0` 时 TS 得 `NaN`/`Inf` / Python 得 0 → 统一为 0；
+  - 仪表盘 panel 尺寸下限 TS `h > 0` / Python `h ≥ 2` → 统一下限。
+
+## 0.3.1
+
+### Added
+
+- Streamable HTTP 网关新增固定分钟窗口的工具调用限流，支持全局上限与单工具上限。
+- TypeScript、Python 的 Streamable HTTP 网关新增本地 JSON Lines 工具调用日志，支持按文件大小或按天/小时轮转、保留份数清理，并记录成功、错误及限流调用；日志不包含工具参数和结果正文。
+- TypeScript、Python 新增统一 SPL 安全评分与执行护栏：递归识别嵌套危险命令，支持 audit/enforce、评分阈值、执行超时、返回条数上限、PII/自定义正则脱敏，并在共享 resource 落盘前应用相同保护。
+
 ## 0.3.0
 
 > 同时提供 TS 与 Python 版本的实现。

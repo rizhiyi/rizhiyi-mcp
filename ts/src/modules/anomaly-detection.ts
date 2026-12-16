@@ -1,7 +1,8 @@
 import { LogEaseClient } from '../client.js';
 import { ApiResponse, PeriodComparisonResult, CorrelationResult, RootCauseAnalysisResult, TimeSeriesPoint } from '../types.js';
-import { analyzeTimeline } from './series-analysis.js';
+import { analyzeTimeline, detectStatisticalAnomalies } from './series-analysis.js';
 import { StatisticsModule } from './statistics.js';
+import { ANALYSIS_MAX_CONCURRENCY } from '../concurrency.js';
 
 type DistributionValueChange = RootCauseAnalysisResult['distribution_drift'][number]['changed_values'][number];
 type DistributionDriftItem = RootCauseAnalysisResult['distribution_drift'][number];
@@ -264,8 +265,8 @@ export class AnomalyDetectionModule {
 
         const counts = pattern.timeline.rows.map((row: any) => row.count || 0);
         
-        // 使用统计学方法检测异常
-        const anomalies = this.detectStatisticalAnomalies(counts);
+        // 使用统计学方法检测异常（阈值/最小样本数来自共享常量，与 Python 一致）
+        const anomalies = detectStatisticalAnomalies(counts);
         
         // 检测时间模式异常
         const temporalAnomalies = this.detectTemporalAnomalies(pattern.timeline);
@@ -420,34 +421,6 @@ export class AnomalyDetectionModule {
         // 使用对数缩放避免大数值主导
         const ratio = count / total;
         return Math.log(1 + ratio * 100) / Math.log(101);
-    }
-
-    /**
-     * 检测统计异常
-     */
-    private detectStatisticalAnomalies(counts: number[]): any[] {
-        if (counts.length < 3) return [];
-        
-        const mean = counts.reduce((a, b) => a + b, 0) / counts.length;
-        const variance = counts.reduce((sum: number, count: number) => sum + Math.pow(count - mean, 2), 0) / counts.length;
-        const stdDev = Math.sqrt(variance);
-        
-        const anomalies = [];
-        const threshold = 2.0; // 2个标准差
-        
-        for (let i = 0; i < counts.length; i++) {
-            const zScore = stdDev > 0 ? Math.abs(counts[i] - mean) / stdDev : 0;
-            if (zScore > threshold) {
-                anomalies.push({
-                    index: i,
-                    value: counts[i],
-                    z_score: zScore,
-                    type: counts[i] > mean ? 'spike' : 'drop'
-                });
-            }
-        }
-        
-        return anomalies;
     }
 
     /**
@@ -647,8 +620,7 @@ export class AnomalyDetectionModule {
             topk?: number,
             query?: string,
             time_range_a?: string,
-            time_range_b?: string,
-            index_name?: string
+            time_range_b?: string
         } = {}
     ): Promise<ApiResponse<PeriodComparisonResult>> {
         try {
@@ -697,7 +669,6 @@ export class AnomalyDetectionModule {
                     query, 
                     options.time_range_a || '', 
                     options.time_range_b || '', 
-                    options.index_name || 'yotta', 
                     compare_fields, 
                     topk
                 );
@@ -740,7 +711,6 @@ export class AnomalyDetectionModule {
         query?: string;
         time_range_a: string;
         time_range_b: string;
-        index_name?: string;
         bucket?: string;
         compare_fields?: string[];
         topk?: number;
@@ -751,7 +721,6 @@ export class AnomalyDetectionModule {
                 query = '*',
                 time_range_a,
                 time_range_b,
-                index_name = 'yotta',
                 bucket,
                 compare_fields = [],
                 topk = 10,
@@ -762,14 +731,12 @@ export class AnomalyDetectionModule {
                 this.timechartQuery.execute({
                     query,
                     time_range: time_range_a,
-                    index_name,
                     bucket,
                     metric_field
                 }),
                 this.timechartQuery.execute({
                     query,
                     time_range: time_range_b,
-                    index_name,
                     bucket,
                     metric_field
                 })
@@ -827,7 +794,7 @@ export class AnomalyDetectionModule {
             let fieldDifferences: any[] = [];
             if (compare_fields.length > 0) {
                 fieldDifferences = await this.compareFields(
-                    query, time_range_a, time_range_b, index_name, compare_fields, topk
+                    query, time_range_a, time_range_b, compare_fields, topk
                 );
             }
 
@@ -870,32 +837,24 @@ export class AnomalyDetectionModule {
         query: string,
         timeRangeA: string,
         timeRangeB: string,
-        indexName: string,
         fields: string[],
         topk: number
     ): Promise<any[]> {
-        const fieldDifferences: any[] = [];
-
-        for (const field of fields) {
-            // 获取两个时间段的字段值分布
+        const fieldResults = await this.mapWithConcurrency(fields, ANALYSIS_MAX_CONCURRENCY, async (field) => {
             const [distA, distB] = await Promise.all([
-                this.getFieldDistribution(query, timeRangeA, indexName, field),
-                this.getFieldDistribution(query, timeRangeB, indexName, field)
+                this.getFieldDistribution(query, timeRangeA, field),
+                this.getFieldDistribution(query, timeRangeB, field)
             ]);
-
-            const differences = this.calculateDistributionDifferences(distA, distB, topk);
-            
-            differences.forEach(diff => {
-                fieldDifferences.push({
+            return this.calculateDistributionDifferences(distA, distB, topk).map(diff => ({
                     field,
                     value: diff.value,
                     count_a: diff.baseline_count,
                     count_b: diff.anomaly_count,
                     change: diff.change_ratio,
                     jsd: diff.jsd
-                });
-            });
-        }
+            }));
+        });
+        const fieldDifferences = fieldResults.flat();
 
         return fieldDifferences
             .sort((a, b) => b.jsd - a.jsd)
@@ -908,7 +867,6 @@ export class AnomalyDetectionModule {
     private async getFieldDistribution(
         query: string,
         timeRange: string,
-        indexName: string,
         field: string,
         limit: number = 20
     ): Promise<Record<string, number>> {
@@ -916,7 +874,6 @@ export class AnomalyDetectionModule {
             field,
             query,
             timeRange,
-            indexName,
             limit
         );
 
@@ -942,7 +899,6 @@ export class AnomalyDetectionModule {
     async executeCorrelationAnalysis(params: {
         query?: string;
         time_range: string;
-        index_name?: string;
         fields?: string[];
         mode?: 'lagged_pearson' | 'fp_growth' | 'auto';
         bucket?: string;
@@ -957,7 +913,6 @@ export class AnomalyDetectionModule {
             const {
                 query = '*',
                 time_range,
-                index_name = 'yotta',
                 fields = [],
                 mode = 'auto',
                 bucket,
@@ -982,7 +937,6 @@ export class AnomalyDetectionModule {
                 const searchResult = await this.logSearch.executeLogSearchSheet(
                     query,
                     time_range,
-                    index_name,
                     { page: 0, size: sample_size },
                     fields
                 );
@@ -1022,7 +976,6 @@ export class AnomalyDetectionModule {
                 return await this.executeLaggedPearsonCorrelation({
                     query,
                     time_range,
-                    index_name,
                     fields,
                     fieldTypes,
                     requested_mode: mode,
@@ -1036,7 +989,6 @@ export class AnomalyDetectionModule {
             return this.executeFpGrowthCorrelation({
                 query,
                 time_range,
-                index_name,
                 fields,
                 fieldTypes,
                 hits,
@@ -1178,7 +1130,6 @@ export class AnomalyDetectionModule {
     private async executeLaggedPearsonCorrelation(params: {
         query: string;
         time_range: string;
-        index_name: string;
         fields: string[];
         fieldTypes: Array<{
             field: string;
@@ -1193,13 +1144,12 @@ export class AnomalyDetectionModule {
         limit: number;
         sample_size: number;
     }): Promise<ApiResponse<CorrelationResult>> {
-        const { query, time_range, index_name, fields, fieldTypes, requested_mode, bucket, max_lag, limit, sample_size } = params;
+        const { query, time_range, fields, fieldTypes, requested_mode, bucket, max_lag, limit, sample_size } = params;
         const timechartResults = await Promise.all(
             fields.map((field) =>
                 this.timechartQuery.execute({
                     query,
                     time_range,
-                    index_name,
                     bucket,
                     metric_field: field
                 })
@@ -1290,7 +1240,6 @@ export class AnomalyDetectionModule {
     private executeFpGrowthCorrelation(params: {
         query: string;
         time_range: string;
-        index_name: string;
         fields: string[];
         fieldTypes: Array<{
             field: string;
@@ -1781,7 +1730,6 @@ export class AnomalyDetectionModule {
         query?: string;
         anomaly_window: string;
         baseline_window: string;
-        index_name?: string;
         candidate_fields?: string[];
         significance_threshold?: number;
         topk?: number;
@@ -1790,6 +1738,7 @@ export class AnomalyDetectionModule {
         slice_max_depth?: number;
         min_slice_support?: number;
         min_slice_lift?: number;
+        max_candidates?: number;
         input_rows?: Array<Record<string, any>>;
     }): Promise<ApiResponse<RootCauseAnalysisResult>> {
         try {
@@ -1797,7 +1746,6 @@ export class AnomalyDetectionModule {
                 query = '*',
                 anomaly_window,
                 baseline_window,
-                index_name = 'yotta',
                 candidate_fields = [],
                 significance_threshold = 0.1,
                 topk = 5,
@@ -1806,20 +1754,22 @@ export class AnomalyDetectionModule {
                 slice_max_depth = 2,
                 min_slice_support = 0.05,
                 min_slice_lift = 2,
+                max_candidates = 6,
                 input_rows = []
             } = params;
 
             const anomalyInputRows = Array.isArray(input_rows) ? input_rows : [];
+            // 优先获取样例行并从样例推断字段，避免在根因分析开始时额外调用 list_fields。
             const [anomalyFields, baselineFields, anomalyOverview, baselineOverview] = await Promise.all([
                 anomalyInputRows.length > 0
-                    ? Promise.resolve<ApiResponse<{ fields: Array<{ name: string; type: string }> }>>({
+                    ? Promise.resolve<ApiResponse<{ hits: Array<Record<string, any>> }>>({
                         status: 200,
                         data: {
-                            fields: this.inferFieldsFromHits(anomalyInputRows)
+                            hits: anomalyInputRows
                         }
                     })
-                    : this.logSearch.executeListFields(query, anomaly_window, index_name),
-                this.logSearch.executeListFields(query, baseline_window, index_name),
+                    : this.logSearch.executeLogSearchSheet(query, anomaly_window, { page: 0, size: sample_size }),
+                this.logSearch.executeLogSearchSheet(query, baseline_window, { page: 0, size: sample_size }),
                 anomalyInputRows.length > 0
                     ? Promise.resolve<ApiResponse<{ total: number }>>({
                         status: 200,
@@ -1827,8 +1777,8 @@ export class AnomalyDetectionModule {
                             total: anomalyInputRows.length
                         }
                     })
-                    : this.logSearch.executeLogSearchSheet(query, anomaly_window, index_name, { page: 0, size: 1 }),
-                this.logSearch.executeLogSearchSheet(query, baseline_window, index_name, { page: 0, size: 1 })
+                    : this.logSearch.executeLogSearchSheet(query, anomaly_window, { page: 0, size: 1 }),
+                this.logSearch.executeLogSearchSheet(query, baseline_window, { page: 0, size: 1 })
             ]);
 
             if (anomalyFields.error || baselineFields.error) {
@@ -1838,19 +1788,22 @@ export class AnomalyDetectionModule {
                 };
             }
 
+            const inferredAnomalyFields = this.inferFieldsFromHits(anomalyFields.data?.hits || []);
+            const inferredBaselineFields = this.inferFieldsFromHits(baselineFields.data?.hits || []);
+            const maxCandidates = Math.min(6, Math.max(1, Number(max_candidates)));
             const fieldsToAnalyze = candidate_fields.length > 0
-                ? Array.from(new Set(candidate_fields.filter(Boolean)))
+                ? Array.from(new Set(candidate_fields.filter(Boolean))).filter((field) => this.isRootCauseFieldEligible(field)).slice(0, maxCandidates)
                 : this.selectRootCauseFields(
-                    baselineFields.data?.fields || [],
-                    anomalyFields.data?.fields || [],
-                    Math.max(topk * 2, 6)
+                    inferredBaselineFields,
+                    inferredAnomalyFields,
+                    Math.min(maxCandidates, Math.max(4, topk))
                 );
 
             const distributionDrift: DistributionDriftItem[] = [];
-            for (const field of fieldsToAnalyze) {
+            const distributionResults = await this.mapWithConcurrency(fieldsToAnalyze, ANALYSIS_MAX_CONCURRENCY, async (field) => {
                 const [baselineCounts, anomalyCounts] = await Promise.all([
-                    this.getFieldDistribution(query, baseline_window, index_name, field, field_value_limit),
-                    this.getFieldDistribution(query, anomaly_window, index_name, field, field_value_limit)
+                    this.getFieldDistribution(query, baseline_window, field, field_value_limit),
+                    this.getFieldDistribution(query, anomaly_window, field, field_value_limit)
                 ]);
 
                 const drift = this.analyzeFieldDistributionDrift(
@@ -1858,16 +1811,14 @@ export class AnomalyDetectionModule {
                     anomalyCounts,
                     Math.max(topk, Math.min(field_value_limit, 10))
                 );
-                if (!drift || drift.drift_score < significance_threshold) {
-                    continue;
-                }
-
-                distributionDrift.push({
+                if (!drift || drift.drift_score < significance_threshold) return null;
+                return {
                     field,
                     ...drift,
                     hypothesis: this.generateDistributionHypothesis(field, drift.changed_values)
-                });
-            }
+                } as DistributionDriftItem;
+            });
+            distributionDrift.push(...distributionResults.filter((item): item is DistributionDriftItem => Boolean(item)));
 
             distributionDrift.sort((a, b) => b.drift_score - a.drift_score);
 
@@ -1875,9 +1826,9 @@ export class AnomalyDetectionModule {
                 query,
                 anomaly_window,
                 baseline_window,
-                index_name,
                 fields: fieldsToAnalyze,
-                anomaly_hits: anomalyInputRows.length > 0 ? anomalyInputRows : undefined,
+                anomaly_hits: (anomalyInputRows.length > 0 ? anomalyInputRows : (anomalyFields.data?.hits || [])),
+                baseline_hits: baselineFields.data?.hits || [],
                 sample_size,
                 slice_max_depth,
                 min_slice_support,
@@ -1907,6 +1858,8 @@ export class AnomalyDetectionModule {
                 ),
                 data: {
                     analyzed_fields: fieldsToAnalyze,
+                    sample_based: true,
+                    query_budget: { candidate_fields: fieldsToAnalyze.length, max_exact_slices: Math.min(5, Math.max(3, topk)) },
                     distribution_drift: distributionDrift.slice(0, topk),
                     suspicious_slices: suspiciousSlices.slice(0, topk),
                     suggested_queries: suggestedQueries,
@@ -1923,17 +1876,22 @@ export class AnomalyDetectionModule {
     }
 
     private inferFieldsFromHits(hits: Array<Record<string, any>>): Array<{ name: string; type: string }> {
-        const fields = new Map<string, string>();
+        const fields = new Map<string, { type: string; values: Set<string> }>();
 
         hits.forEach((hit) => {
             Object.entries(hit || {}).forEach(([key, value]) => {
-                if (!fields.has(key)) {
-                    fields.set(key, this.detectFieldTypeFromValue(value));
-                }
+                const current = fields.get(key) || { type: this.detectFieldTypeFromValue(value), values: new Set<string>() };
+                if (value !== null && value !== undefined && typeof value !== 'object') current.values.add(String(value));
+                fields.set(key, current);
             });
         });
 
-        return Array.from(fields.entries()).map(([name, type]) => ({ name, type }));
+        return Array.from(fields.entries()).map(([name, item]) => ({
+            name,
+            type: item.type,
+            distinct_count: item.values.size,
+            total: hits.length
+        } as any));
     }
 
     private detectFieldTypeFromValue(value: any): string {
@@ -1972,6 +1930,7 @@ export class AnomalyDetectionModule {
                 const fieldName = String(field?.name || '');
                 return fieldName.length > 0 &&
                     !fieldName.startsWith('_') &&
+                    this.isRootCauseFieldEligible(fieldName) &&
                     distinctCount > 1 &&
                     distinctCount <= 200;
             })
@@ -1984,6 +1943,13 @@ export class AnomalyDetectionModule {
             })
             .map((field) => field.name)
             .slice(0, limit);
+    }
+
+    private isRootCauseFieldEligible(fieldName: string): boolean {
+        const normalized = String(fieldName || '').trim().toLowerCase();
+        if (!normalized || normalized.startsWith('_')) return false;
+        return !/(^|[_\.\-])(trace|span|session|request|correlation|url|uri|raw|message|body|payload|id)$/.test(normalized)
+            && !/(trace|session|request[_-]?id|url|uri|raw[_-]?message|stack|payload|body)/.test(normalized);
     }
 
     /**
@@ -2061,9 +2027,9 @@ export class AnomalyDetectionModule {
         query: string;
         anomaly_window: string;
         baseline_window: string;
-        index_name: string;
         fields: string[];
         anomaly_hits?: Array<Record<string, any>>;
+        baseline_hits?: Array<Record<string, any>>;
         sample_size: number;
         slice_max_depth: number;
         min_slice_support: number;
@@ -2074,9 +2040,9 @@ export class AnomalyDetectionModule {
             query,
             anomaly_window,
             baseline_window,
-            index_name,
             fields,
             anomaly_hits,
+            baseline_hits,
             sample_size,
             slice_max_depth,
             min_slice_support,
@@ -2096,12 +2062,15 @@ export class AnomalyDetectionModule {
                     hits: anomaly_hits
                 }
             })
-            : this.logSearch.executeLogSearchSheet(query, anomaly_window, index_name, { page: 0, size: sample_size }, sampledFields);
+            : this.logSearch.executeLogSearchSheet(query, anomaly_window, { page: 0, size: sample_size }, sampledFields);
+        const baselineSamplePromise = Array.isArray(baseline_hits) && baseline_hits.length > 0
+            ? Promise.resolve<ApiResponse<{ hits: Array<Record<string, any>> }>>({ status: 200, data: { hits: baseline_hits } })
+            : this.logSearch.executeLogSearchSheet(query, baseline_window, { page: 0, size: sample_size }, sampledFields);
         const [anomalySample, baselineSample, anomalyTotal, baselineTotal] = await Promise.all([
             anomalySamplePromise,
-            this.logSearch.executeLogSearchSheet(query, baseline_window, index_name, { page: 0, size: sample_size }, sampledFields),
-            this.getExactQueryCount(query, anomaly_window, index_name),
-            this.getExactQueryCount(query, baseline_window, index_name)
+            baselineSamplePromise,
+            this.getExactQueryCount(query, anomaly_window),
+            this.getExactQueryCount(query, baseline_window)
         ]);
 
         if (anomalySample.error || baselineSample.error || anomalyTotal <= 0 || baselineTotal <= 0) {
@@ -2157,14 +2126,14 @@ export class AnomalyDetectionModule {
             })
             .filter((item) => item.anomalySupport >= min_slice_support && item.lift >= min_slice_lift)
             .sort((a, b) => b.score - a.score)
-            .slice(0, Math.max(topk * 3, 10));
+            // 精确验证只保留排名靠前的 3～5 个候选，避免候选组合导致查询爆炸。
+            .slice(0, Math.min(5, Math.max(3, topk)));
 
-        const exactSlices: SuspiciousSliceItem[] = [];
-        for (const candidate of preliminarySlices) {
+        const exactResults = await this.mapWithConcurrency(preliminarySlices, ANALYSIS_MAX_CONCURRENCY, async (candidate) => {
             const sliceQuery = this.buildSliceQuery(query, candidate.terms);
             const [anomalyCount, baselineCount] = await Promise.all([
-                this.getExactQueryCount(sliceQuery, anomaly_window, index_name),
-                this.getExactQueryCount(sliceQuery, baseline_window, index_name)
+                this.getExactQueryCount(sliceQuery, anomaly_window),
+                this.getExactQueryCount(sliceQuery, baseline_window)
             ]);
 
             const anomalySupport = anomalyTotal > 0 ? anomalyCount / anomalyTotal : 0;
@@ -2173,10 +2142,10 @@ export class AnomalyDetectionModule {
             const score = this.calculateSliceScore(anomalySupport, lift, candidate.terms.length);
 
             if (anomalySupport < min_slice_support || lift < min_slice_lift) {
-                continue;
+                return null;
             }
 
-            exactSlices.push({
+            return {
                 slice: Object.fromEntries(candidate.terms.map((term) => [term.field, term.value])),
                 slice_terms: candidate.terms.map((term) => `${term.field}=${term.value}`),
                 depth: candidate.terms.length,
@@ -2187,13 +2156,31 @@ export class AnomalyDetectionModule {
                 lift,
                 score,
                 query: sliceQuery
-            });
-        }
+            } as SuspiciousSliceItem;
+        });
 
-        return exactSlices
+        return exactResults.filter((item): item is SuspiciousSliceItem => Boolean(item))
             .sort((a, b) => b.score - a.score)
             .filter((item, index, array) => array.findIndex((candidate) => candidate.query === item.query) === index)
             .slice(0, topk);
+    }
+
+    private async mapWithConcurrency<T, R>(
+        items: T[],
+        concurrency: number,
+        worker: (item: T, index: number) => Promise<R>
+    ): Promise<R[]> {
+        const results = new Array<R>(items.length);
+        let next = 0;
+        const run = async () => {
+            while (true) {
+                const index = next++;
+                if (index >= items.length) return;
+                results[index] = await worker(items[index], index);
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(Math.max(1, concurrency), items.length) }, run));
+        return results;
     }
 
     private generateSliceCandidates(termsByField: Map<string, SliceTerm[]>, maxDepth: number): SliceTerm[][] {
@@ -2261,11 +2248,10 @@ export class AnomalyDetectionModule {
         return Number((anomalySupport * Math.log2(lift + 1) * depth).toFixed(6));
     }
 
-    private async getExactQueryCount(query: string, timeRange: string, indexName: string): Promise<number> {
+    private async getExactQueryCount(query: string, timeRange: string): Promise<number> {
         const countResult = await this.logSearch.executeLogSearchSheet(
             `${query} | stats count() as count`,
             timeRange,
-            indexName,
             { page: 0, size: 1 },
             ['count']
         );
@@ -2338,7 +2324,6 @@ export class AnomalyDetectionModule {
     async executeAnomalyPoints(params: {
         query?: string;
         time_range: string;
-        index_name?: string;
         bucket?: string;
         metric_field?: string;
         method?: string;
@@ -2350,7 +2335,6 @@ export class AnomalyDetectionModule {
         return statistics.executeAnomalyPoints(
             params.query || '*',
             params.time_range,
-            params.index_name || 'yotta',
             params.bucket,
             params.metric_field,
             params.method || 'zscore',
@@ -2365,7 +2349,6 @@ export class AnomalyDetectionModule {
     async executeTrendSummary(params: {
         query?: string;
         time_range: string;
-        index_name?: string;
         bucket?: string;
         metric_field?: string;
         limit_peaks?: number;
@@ -2375,31 +2358,9 @@ export class AnomalyDetectionModule {
         return statistics.executeTrendSummary(
             params.query || '*',
             params.time_range,
-            params.index_name || 'yotta',
             params.bucket,
             params.metric_field,
             params.limit_peaks || 3
-        );
-    }
-
-    /**
-     * 数据概览
-     */
-    async executeDataOverview(params: {
-        query?: string;
-        time_range: string;
-        index_name?: string;
-        metric_field?: string;
-        percentiles?: number[];
-    }): Promise<ApiResponse<any>> {
-        // 使用统计模块的数据概览功能
-        const statistics = new StatisticsModule(this.client);
-        return statistics.executeDataOverview(
-            params.query || '*',
-            params.time_range,
-            params.index_name || 'yotta',
-            params.metric_field,
-            params.percentiles || [50, 90, 99]
         );
     }
 
@@ -2409,7 +2370,6 @@ export class AnomalyDetectionModule {
     async executeTrendForecast(params: {
         query?: string;
         time_range: string;
-        index_name?: string;
         bucket?: string;
         horizon?: number;
         method?: string;
@@ -2429,7 +2389,6 @@ export class AnomalyDetectionModule {
     async executeAnomalyAlert(params: {
         query?: string;
         time_range: string;
-        index_name?: string;
         bucket?: string;
         method?: string;
         threshold?: number;

@@ -8,36 +8,39 @@ from .log_tools_business import LogToolsBusinessService
 from .log_tools_definitions import SEARCH_TOOLS
 from .config import RuntimeConfig
 from .http_client import LogEaseHttpClient
+from .query_cache import QueryCache
 from .shared_result_store import SharedResultStoreError, read_shared_result, save_shared_result
 from .servers import McpServerError, RizhiyiFastMCPServer, ServiceRuntimeState, get_current_server_context
 from .types import ApiResponse, SharedResultSummary, ToolCallResult
+from .instructions import load_log_tools_instructions
 
-SERVER_LEVEL_INSTRUCTIONS = """使用说明:
-## 核心原则：先统计，后采样
-1. 数量：时间窗口内有多少日志？
-2. 分布：涉及哪些服务/级别/错误类型？
-3. 趋势：数量在增加、稳定还是减少？
-4. 再采样：先摸清全局，再获取具体条目
-5. 若后续要创建或更新 dashboard 图表，请先调用 query_precheck，确认 query 语法、数据和字段映射都没问题。
+SERVER_LEVEL_INSTRUCTIONS = load_log_tools_instructions()
 
-## 分析框架
-### 第一步：俯瞰全局
-- 日志总量
-- 错误率及其分布
-- 受影响最大的服务
 
-### 第二步：识别模式
-- 错误聚集（短时间内大量错误）
-- 时间规律（从 X 时间点开始）
-- 服务关联（服务 A 报错 -> 服务 B 报错）
+class ResourceKindMismatch(Exception):
+    """resource_uri 的 result_kind 与消费方期望不匹配，需要模型可自我修正的错误。"""
 
-### 第三步：精准采样
-- 在错误高峰处采样
-- 获取每种不同错误类型的示例
-- 与基线时段对比
-## 如需减少上下文，请优先传 fields 仅选择关键字段。
-## 若用户已明确要求“最近 N 条日志并做关联/根因分析”，优先一次 log_search_sheet 后直接复用其返回的 resource_uri，不要额外补做趋势/字段探测。
-## 遇到错误时，优先根据 suggestion 字段修正参数后自动重试一次。"""
+
+def resolve_log_reduce_deadline_ms(runtime_config: RuntimeConfig, requested: Any) -> int:
+    """把轮询 deadline 收敛到统一工具执行超时之内。
+
+    聚类预览是长轮询工具，若自身 deadline 不小于外层工具超时，
+    外层会先抛出 SPL_EXECUTION_TIMEOUT（且不含 sid），调用方将无法继续轮询。
+    这里预留 3 秒收尾，判定逻辑与 ``_execute_tool_with_guardrails`` 保持一致。
+    """
+    if runtime_config.mcp_guardrails_enabled and runtime_config.mcp_guardrail_enforce_mode == "enforce":
+        timeout_seconds = float(runtime_config.mcp_guardrail_exec_timeout_seconds)
+    else:
+        timeout_seconds = float(runtime_config.upstream_timeout_seconds)
+    budget_ms = max(3000, int(timeout_seconds * 1000) - 3000)
+    try:
+        requested_ms = int(requested)
+    except (TypeError, ValueError):
+        requested_ms = 20000
+    if requested_ms <= 0:
+        requested_ms = 20000
+    return max(1000, min(requested_ms, budget_ms))
+
 
 class LogToolsServer(RizhiyiFastMCPServer):
     def __init__(self, runtime_config: RuntimeConfig, service_state: ServiceRuntimeState) -> None:
@@ -53,11 +56,30 @@ class LogToolsServer(RizhiyiFastMCPServer):
         base_url = runtime_config.logease_base_url.rstrip("/")
         self._web_base_url = base_url if base_url else ""
         self._business_service = LogToolsBusinessService(self._request_json)
+        self._query_cache = QueryCache({
+            "timechart": runtime_config.mcp_query_cache_timechart_ttl_seconds,
+            "overview": runtime_config.mcp_query_cache_overview_ttl_seconds,
+            "fields": runtime_config.mcp_query_cache_fields_ttl_seconds,
+            "field_values": runtime_config.mcp_query_cache_field_values_ttl_seconds,
+            "sample_rows": runtime_config.mcp_query_cache_sample_rows_ttl_seconds,
+            "exact_count": runtime_config.mcp_query_cache_exact_count_ttl_seconds,
+        })
 
     def _custom_tool_definitions(self) -> list[Any]:
         return SEARCH_TOOLS
 
     async def call_tool(self, name: str, arguments: dict | None) -> ToolCallResult:
+        try:
+            return await self._dispatch_tool(name, arguments)
+        except ResourceKindMismatch as exc:
+            return self._build_tool_error(
+                "RESOURCE_KIND_MISMATCH",
+                str(exc),
+                "请改用对应分析工具产出的 resource_uri；例如时间序列请用 trend_summary，"
+                "日志样例请用 log_search_sheet。",
+            )
+
+    async def _dispatch_tool(self, name: str, arguments: dict | None) -> ToolCallResult:
         safe_arguments = arguments or {}
 
         if name == "log_search_sheet":
@@ -65,9 +87,22 @@ class LogToolsServer(RizhiyiFastMCPServer):
                 return self._build_tool_error(
                     "MISSING_REQUIRED_PARAM",
                     "缺少必填参数 time_range。",
-                    "请传入 time_range，例如 now-15m,now。",
+                    "请传入 time_range（开始,结束）。相对如 now-15m,now；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 2026-12-11:00:00:00,2026-12-11:07:00:00。",
                 )
             result = await self._execute_log_search_sheet(safe_arguments)
+            return self._format_result(name, result, safe_arguments)
+
+        if name == "data_overview":
+            if not self._require_non_empty_str(safe_arguments, "time_range"):
+                return self._build_tool_error(
+                    "MISSING_REQUIRED_PARAM",
+                    "缺少必填参数 time_range。",
+                    "请传入 time_range（开始,结束）。相对如 now-15m,now；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 2026-12-11:00:00:00,2026-12-11:07:00:00。",
+                )
+            result = await self._business_service.execute_data_overview(
+                query=self._coerce_str(safe_arguments.get("query"), default="*"),
+                time_range=self._coerce_str(safe_arguments.get("time_range"), default="now-15m,now"),
+            )
             return self._format_result(name, result, safe_arguments)
 
         if name == "list_fields":
@@ -75,7 +110,7 @@ class LogToolsServer(RizhiyiFastMCPServer):
                 return self._build_tool_error(
                     "MISSING_REQUIRED_PARAM",
                     "缺少必填参数 time_range。",
-                    "请传入 time_range，例如 now-15m,now。",
+                    "请传入 time_range（开始,结束）。相对如 now-15m,now；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 2026-12-11:00:00:00,2026-12-11:07:00:00。",
                 )
             result = await self._execute_list_fields(safe_arguments)
             return self._format_result(name, result, safe_arguments)
@@ -107,12 +142,11 @@ class LogToolsServer(RizhiyiFastMCPServer):
                 return self._build_tool_error(
                     "MISSING_REQUIRED_PARAM",
                     "缺少必填参数 time_range。",
-                    "请传入 time_range，例如 now-15m,now。",
+                    "请传入 time_range（开始,结束）。相对如 now-15m,now；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 2026-12-11:00:00:00,2026-12-11:07:00:00。",
                 )
             result = await self._business_service.execute_log_reduce_pattern(
                 query=self._coerce_str(safe_arguments.get("query"), default="*"),
                 time_range=self._coerce_str(safe_arguments.get("time_range"), default="now-15m,now"),
-                index_name=self._coerce_str(safe_arguments.get("index_name"), default="yotta"),
                 pattern_options=safe_arguments.get("pattern_options")
                 if isinstance(safe_arguments.get("pattern_options"), dict)
                 else {},
@@ -133,8 +167,9 @@ class LogToolsServer(RizhiyiFastMCPServer):
                 sid=sid,
                 max_retries=self._coerce_int(safe_arguments.get("max_retries"), default=10, minimum=1),
                 retry_interval_ms=self._coerce_int(
-                    safe_arguments.get("retry_interval"), default=5000, minimum=0
+                    safe_arguments.get("retry_interval"), default=1000, minimum=0
                 ),
+                deadline_ms=self._resolve_log_reduce_deadline_ms(safe_arguments.get("deadline_ms")),
             )
             if (
                 not result.error
@@ -157,7 +192,7 @@ class LogToolsServer(RizhiyiFastMCPServer):
             return self._format_result(name, result, safe_arguments)
 
         if name == "trend_summary":
-            reused_series = self._resolve_reused_time_series(safe_arguments, key="resource_uri")
+            reused_series = self._resolve_reused_time_series(safe_arguments, key="resource_uri", consumer="trend_summary")
             if reused_series is not None:
                 result = self._business_service.execute_trend_summary_with_data(
                     reused_series,
@@ -168,12 +203,11 @@ class LogToolsServer(RizhiyiFastMCPServer):
                 return self._build_tool_error(
                     "MISSING_REQUIRED_PARAM",
                     "缺少必填参数 time_range 或 resource_uri。",
-                    "请传入 time_range，例如 now-15m,now，或传入包含时间序列数据的 resource_uri。",
+                    "请传入 time_range（开始,结束），或传入包含时间序列数据的 resource_uri。相对如 now-15m,now；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。",
                 )
             result = await self._business_service.execute_trend_summary(
                 query=self._coerce_str(safe_arguments.get("query"), default="*"),
                 time_range=self._coerce_str(safe_arguments.get("time_range"), default="now-15m,now"),
-                index_name=self._coerce_str(safe_arguments.get("index_name"), default="yotta"),
                 bucket=self._optional_str(safe_arguments.get("bucket")),
                 metric_field=self._optional_str(safe_arguments.get("metric_field")),
                 limit_peaks=self._coerce_int(safe_arguments.get("limit_peaks"), default=3, minimum=1),
@@ -181,7 +215,7 @@ class LogToolsServer(RizhiyiFastMCPServer):
             return self._format_result(name, result, safe_arguments)
 
         if name == "anomaly_points":
-            reused_series = self._resolve_reused_time_series(safe_arguments, key="resource_uri")
+            reused_series = self._resolve_reused_time_series(safe_arguments, key="resource_uri", consumer="anomaly_points")
             if reused_series is not None:
                 result = self._business_service.execute_anomaly_points_with_data(
                     reused_series,
@@ -194,12 +228,11 @@ class LogToolsServer(RizhiyiFastMCPServer):
                 return self._build_tool_error(
                     "MISSING_REQUIRED_PARAM",
                     "缺少必填参数 time_range 或 resource_uri。",
-                    "请传入 time_range，例如 now-15m,now，或传入包含时间序列数据的 resource_uri。",
+                    "请传入 time_range（开始,结束），或传入包含时间序列数据的 resource_uri。相对如 now-15m,now；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。",
                 )
             result = await self._business_service.execute_anomaly_points(
                 query=self._coerce_str(safe_arguments.get("query"), default="*"),
                 time_range=self._coerce_str(safe_arguments.get("time_range"), default="now-15m,now"),
-                index_name=self._coerce_str(safe_arguments.get("index_name"), default="yotta"),
                 bucket=self._optional_str(safe_arguments.get("bucket")),
                 metric_field=self._optional_str(safe_arguments.get("metric_field")),
                 method=self._coerce_str(safe_arguments.get("method"), default="zscore"),
@@ -232,7 +265,6 @@ class LogToolsServer(RizhiyiFastMCPServer):
                     query=self._coerce_str(safe_arguments.get("query"), default="*"),
                     time_range_a=self._optional_str(safe_arguments.get("time_range_a")),
                     time_range_b=self._optional_str(safe_arguments.get("time_range_b")),
-                    index_name=self._coerce_str(safe_arguments.get("index_name"), default="yotta"),
                     compare_fields=self._normalize_string_list(safe_arguments.get("compare_fields")),
                     topk=self._coerce_int(safe_arguments.get("topk"), default=10, minimum=1),
                 )
@@ -249,7 +281,6 @@ class LogToolsServer(RizhiyiFastMCPServer):
                 query=self._coerce_str(safe_arguments.get("query"), default="*"),
                 time_range_a=self._coerce_str(safe_arguments.get("time_range_a"), default=""),
                 time_range_b=self._coerce_str(safe_arguments.get("time_range_b"), default=""),
-                index_name=self._coerce_str(safe_arguments.get("index_name"), default="yotta"),
                 bucket=self._optional_str(safe_arguments.get("bucket")),
                 compare_fields=self._normalize_string_list(safe_arguments.get("compare_fields")),
                 topk=self._coerce_int(safe_arguments.get("topk"), default=10, minimum=1),
@@ -262,12 +293,11 @@ class LogToolsServer(RizhiyiFastMCPServer):
                 return self._build_tool_error(
                     "MISSING_REQUIRED_PARAM",
                     "缺少必填参数 time_range。",
-                    "请传入 time_range，例如 now-15m,now。",
+                    "请传入 time_range（开始,结束）。相对如 now-15m,now；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔），如 2026-12-11:00:00:00,2026-12-11:07:00:00。",
                 )
             result = await self._business_service.execute_correlation_analysis(
                 query=self._coerce_str(safe_arguments.get("query"), default="*"),
                 time_range=self._coerce_str(safe_arguments.get("time_range"), default="now-15m,now"),
-                index_name=self._coerce_str(safe_arguments.get("index_name"), default="yotta"),
                 fields=self._normalize_string_list(safe_arguments.get("fields")),
                 mode=self._coerce_str(safe_arguments.get("mode"), default="auto"),
                 bucket=self._optional_str(safe_arguments.get("bucket")),
@@ -276,7 +306,7 @@ class LogToolsServer(RizhiyiFastMCPServer):
                 min_confidence=self._coerce_float(safe_arguments.get("min_confidence"), default=0.6),
                 sample_size=self._coerce_int(safe_arguments.get("sample_size"), default=500, minimum=1),
                 limit=self._coerce_int(safe_arguments.get("limit"), default=20, minimum=1),
-                input_rows=self._resolve_reused_rows(safe_arguments, key="resource_uri"),
+                input_rows=self._resolve_reused_rows(safe_arguments, key="resource_uri", consumer="correlation_analysis"),
             )
             return self._format_result(name, result, safe_arguments)
 
@@ -293,7 +323,6 @@ class LogToolsServer(RizhiyiFastMCPServer):
                 query=self._coerce_str(safe_arguments.get("query"), default="*"),
                 anomaly_window=self._coerce_str(safe_arguments.get("anomaly_window"), default=""),
                 baseline_window=self._coerce_str(safe_arguments.get("baseline_window"), default=""),
-                index_name=self._coerce_str(safe_arguments.get("index_name"), default="yotta"),
                 candidate_fields=self._normalize_string_list(safe_arguments.get("candidate_fields")),
                 significance_threshold=self._coerce_float(
                     safe_arguments.get("significance_threshold"), default=0.1
@@ -308,12 +337,13 @@ class LogToolsServer(RizhiyiFastMCPServer):
                     safe_arguments.get("min_slice_support"), default=0.05
                 ),
                 min_slice_lift=self._coerce_float(safe_arguments.get("min_slice_lift"), default=2.0),
-                input_rows=self._resolve_reused_rows(safe_arguments, key="resource_uri"),
+                max_candidates=self._coerce_int(safe_arguments.get("max_candidates"), default=6, minimum=1),
+                input_rows=self._resolve_reused_rows(safe_arguments, key="resource_uri", consumer="root_cause_suggestions"),
             )
             return self._format_result(name, result, safe_arguments)
 
         if name == "trend_forecast":
-            reused_series = self._resolve_reused_time_series(safe_arguments, key="resource_uri")
+            reused_series = self._resolve_reused_time_series(safe_arguments, key="resource_uri", consumer="trend_forecast")
             if reused_series is not None:
                 result = self._business_service.execute_trend_forecast_with_data(
                     reused_series,
@@ -328,12 +358,11 @@ class LogToolsServer(RizhiyiFastMCPServer):
                 return self._build_tool_error(
                     "MISSING_REQUIRED_PARAM",
                     "缺少必填参数 time_range 或 resource_uri。",
-                    "请传入 time_range，例如 now-24h,now，或传入包含时间序列数据的 resource_uri。",
+                    "请传入 time_range（开始,结束），或传入包含时间序列数据的 resource_uri。相对如 now-24h,now；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。",
                 )
             result = await self._business_service.execute_trend_forecast(
                 query=self._coerce_str(safe_arguments.get("query"), default="*"),
                 time_range=self._coerce_str(safe_arguments.get("time_range"), default="now-24h,now"),
-                index_name=self._coerce_str(safe_arguments.get("index_name"), default="yotta"),
                 bucket=self._optional_str(safe_arguments.get("bucket")),
                 horizon=self._coerce_int(safe_arguments.get("horizon"), default=12, minimum=1),
                 method=self._coerce_str(safe_arguments.get("method"), default="linear_regression"),
@@ -345,7 +374,7 @@ class LogToolsServer(RizhiyiFastMCPServer):
             return self._format_result(name, result, safe_arguments)
 
         if name == "anomaly_alert":
-            reused_series = self._resolve_reused_time_series(safe_arguments, key="resource_uri")
+            reused_series = self._resolve_reused_time_series(safe_arguments, key="resource_uri", consumer="anomaly_alert")
             if reused_series is not None:
                 result = self._business_service.execute_anomaly_alert_with_data(
                     reused_series,
@@ -364,12 +393,11 @@ class LogToolsServer(RizhiyiFastMCPServer):
                 return self._build_tool_error(
                     "MISSING_REQUIRED_PARAM",
                     "缺少必填参数 time_range 或 resource_uri。",
-                    "请传入 time_range，例如 now-24h,now，或传入包含时间序列数据的 resource_uri。",
+                    "请传入 time_range（开始,结束），或传入包含时间序列数据的 resource_uri。相对如 now-24h,now；绝对时间用 yyyy-MM-dd:HH:mm:ss（日期与时间用冒号分隔）。",
                 )
             result = await self._business_service.execute_anomaly_alert(
                 query=self._coerce_str(safe_arguments.get("query"), default="*"),
                 time_range=self._coerce_str(safe_arguments.get("time_range"), default="now-24h,now"),
-                index_name=self._coerce_str(safe_arguments.get("index_name"), default="yotta"),
                 bucket=self._optional_str(safe_arguments.get("bucket")),
                 method=self._coerce_str(safe_arguments.get("method"), default="prediction_band"),
                 threshold=self._coerce_float(safe_arguments.get("threshold"), default=3.0),
@@ -389,6 +417,9 @@ class LogToolsServer(RizhiyiFastMCPServer):
     async def close(self) -> None:
         return None
 
+    def _resolve_log_reduce_deadline_ms(self, requested: Any) -> int:
+        return resolve_log_reduce_deadline_ms(self.runtime_config, requested)
+
     async def _request_json(
         self,
         path: str,
@@ -396,11 +427,17 @@ class LogToolsServer(RizhiyiFastMCPServer):
         params: dict[str, Any] | None = None,
     ) -> ApiResponse[dict[str, Any]]:
         context = get_current_server_context()
-        client = LogEaseHttpClient(context.runtime_config.create_http_client_config(context.auth_context))
-        try:
-            return await client.get(path, params=params)
-        finally:
-            await client.close()
+        safe_params = dict(params or {})
+        identity = f"{context.auth_context.username or ''}|{context.auth_context.headers.get('Authorization', '')}"
+        async def fetch() -> ApiResponse[dict[str, Any]]:
+            client = LogEaseHttpClient(context.runtime_config.create_http_client_config(context.auth_context))
+            try:
+                return await client.get(path, params=safe_params)
+            finally:
+                await client.close()
+        return await self._query_cache.get_or_fetch(
+            path=path, params=safe_params, identity=identity, fetch=fetch
+        )
 
     async def _execute_log_search_sheet(self, arguments: dict[str, Any]) -> ApiResponse[dict[str, Any]]:
         page = self._coerce_int(arguments.get("page"), default=0, minimum=0)
@@ -409,7 +446,6 @@ class LogToolsServer(RizhiyiFastMCPServer):
         effective_size = size if size is not None else limit
         query = self._coerce_str(arguments.get("query"), default="*")
         time_range = self._coerce_str(arguments.get("time_range"), default="now-15m,now")
-        index_name = self._coerce_str(arguments.get("index_name"), default="yotta")
         fields = arguments.get("fields")
 
         response = await self._request_json(
@@ -417,7 +453,6 @@ class LogToolsServer(RizhiyiFastMCPServer):
             params={
                 "query": query,
                 "time_range": time_range,
-                "index_name": index_name,
                 "page": page,
                 "size": effective_size,
             },
@@ -428,7 +463,7 @@ class LogToolsServer(RizhiyiFastMCPServer):
         raw_rows = response.data.get("results", {}).get("sheets", {}).get("rows", [])
         rows = raw_rows if isinstance(raw_rows, list) else []
         total = self._coerce_int(response.data.get("results", {}).get("total_hits"), default=len(rows), minimum=0)
-        hits = [self._inject_quick_links(row, query, time_range, index_name) for row in rows if isinstance(row, dict)]
+        hits = [self._inject_quick_links(row, query, time_range) for row in rows if isinstance(row, dict)]
 
         if isinstance(fields, list) and fields:
             requested_fields = [str(field) for field in fields if str(field).strip()]
@@ -452,14 +487,11 @@ class LogToolsServer(RizhiyiFastMCPServer):
     async def _execute_list_fields(self, arguments: dict[str, Any]) -> ApiResponse[dict[str, Any]]:
         query = self._coerce_str(arguments.get("query"), default="*")
         time_range = self._coerce_str(arguments.get("time_range"), default="now-15m,now")
-        index_name = self._coerce_str(arguments.get("index_name"), default="yotta")
-
         response = await self._request_json(
             "/api/v3/search/sheets/",
             params={
                 "query": query,
                 "time_range": time_range,
-                "index_name": index_name,
                 "page": 0,
                 "size": 0,
                 "fields": True,
@@ -494,7 +526,6 @@ class LogToolsServer(RizhiyiFastMCPServer):
         field = self._coerce_str(arguments.get("field"), default="")
         query = self._coerce_str(arguments.get("query"), default="*")
         time_range = self._coerce_str(arguments.get("time_range"), default="now-15m,now")
-        index_name = self._coerce_str(arguments.get("index_name"), default="yotta")
         limit = self._coerce_int(arguments.get("limit"), default=100, minimum=0)
 
         field_query = f"{query} | stats count by {field}" if query != "*" else f"* | stats count by {field}"
@@ -503,7 +534,6 @@ class LogToolsServer(RizhiyiFastMCPServer):
             params={
                 "query": field_query,
                 "time_range": time_range,
-                "index_name": index_name,
                 "page": 0,
                 "size": limit,
                 "fields": True,
@@ -534,7 +564,6 @@ class LogToolsServer(RizhiyiFastMCPServer):
     async def _execute_query_precheck(self, arguments: dict[str, Any]) -> ApiResponse[dict[str, Any]]:
         query = self._coerce_str(arguments.get("query"), default="")
         time_range = self._coerce_str(arguments.get("time_range"), default="now-15m,now")
-        index_name = self._coerce_str(arguments.get("index_name"), default="yotta")
         mode = self._coerce_str(arguments.get("mode"), default="full")
         expected_fields = self._normalize_string_list(arguments.get("expected_fields"))
         field_mapping = arguments.get("field_mapping") if isinstance(arguments.get("field_mapping"), dict) else {}
@@ -558,7 +587,6 @@ class LogToolsServer(RizhiyiFastMCPServer):
             data_response = await self._execute_query_data_precheck(
                 query=query,
                 time_range=time_range,
-                index_name=index_name,
                 sample_size=sample_size,
                 terminated_after_size=terminated_after_size,
                 sample_fields=merged_sample_fields,
@@ -658,7 +686,6 @@ class LogToolsServer(RizhiyiFastMCPServer):
         *,
         query: str,
         time_range: str,
-        index_name: str,
         sample_size: int,
         terminated_after_size: int,
         sample_fields: list[str],
@@ -668,7 +695,6 @@ class LogToolsServer(RizhiyiFastMCPServer):
             params={
                 "query": query,
                 "time_range": time_range,
-                "index_name": index_name,
                 "size": sample_size,
                 "fields": True,
                 "timeline": "false",
@@ -742,7 +768,6 @@ class LogToolsServer(RizhiyiFastMCPServer):
                     summary=self._build_shared_result_summary(tool_name, payload),
                     source_query=self._optional_str(arguments.get("query")),
                     time_range=self._resolve_primary_time_range(arguments),
-                    index_name=self._optional_str(arguments.get("index_name")),
                     upstream_sid=self._extract_sid_from_payload(payload),
                     ttl_seconds=self._parse_ttl_seconds(arguments),
                 )
@@ -761,6 +786,8 @@ class LogToolsServer(RizhiyiFastMCPServer):
                     "resource_mime_type": envelope.resource_mime_type,
                     "tool_name": envelope.tool_name,
                     "result_kind": envelope.result_kind,
+                    "source_query": envelope.source_query,
+                    "time_range": envelope.time_range,
                     "created_at": envelope.created_at,
                     "expires_at": envelope.expires_at,
                     "payload_bytes": envelope.payload_bytes,
@@ -917,19 +944,41 @@ class LogToolsServer(RizhiyiFastMCPServer):
         if not resource_uri:
             return ""
         try:
-            envelope = read_shared_result(self.runtime_config, resource_uri)
+            envelope = read_shared_result(self.runtime_config, resource_uri, route_name=self.route_name)
         except SharedResultStoreError:
             return ""
         return self._extract_sid_from_payload(envelope.payload) or self._optional_str(envelope.upstream_sid) or ""
 
-    def _resolve_reused_rows(self, arguments: dict[str, Any], *, key: str) -> list[dict[str, Any]]:
-        payload = self._read_resource_payload(arguments.get(key))
+    def _assert_resource_kind(self, envelope: Any, expected: tuple[str, ...], consumer: str) -> None:
+        kind = getattr(envelope, "result_kind", None)
+        if kind in expected:
+            return
+        tool_name = getattr(envelope, "tool_name", "unknown")
+        raise ResourceKindMismatch(
+            f"resource_uri 的类型是 {kind}（{tool_name}），"
+            f"{consumer} 需要 {' / '.join(expected)}。建议：改用对应分析工具产出的 resource_uri。"
+        )
+
+    def _resolve_reused_rows(
+        self,
+        arguments: dict[str, Any],
+        *,
+        key: str,
+        consumer: str,
+    ) -> list[dict[str, Any]]:
+        payload = self._read_resource_payload(arguments.get(key), expected=("rows",), consumer=consumer)
         if payload is None:
             return []
         return self._extract_rows_from_payload(payload)
 
-    def _resolve_reused_time_series(self, arguments: dict[str, Any], *, key: str) -> list[dict[str, Any]] | None:
-        payload = self._read_resource_payload(arguments.get(key))
+    def _resolve_reused_time_series(
+        self,
+        arguments: dict[str, Any],
+        *,
+        key: str,
+        consumer: str,
+    ) -> list[dict[str, Any]] | None:
+        payload = self._read_resource_payload(arguments.get(key), expected=("timeseries",), consumer=consumer)
         if payload is None:
             return None
         return self._extract_time_series_from_payload(payload)
@@ -946,16 +995,28 @@ class LogToolsServer(RizhiyiFastMCPServer):
             return direct_value
         if isinstance(direct_value, list):
             return direct_value
-        return self._read_resource_payload(arguments.get(resource_key))
+        return self._read_resource_payload(
+            arguments.get(resource_key),
+            expected=("timeseries",),
+            consumer="period_compare",
+        )
 
-    def _read_resource_payload(self, value: Any) -> dict[str, Any] | None:
+    def _read_resource_payload(
+        self,
+        value: Any,
+        *,
+        expected: tuple[str, ...] = (),
+        consumer: str = "",
+    ) -> dict[str, Any] | None:
         resource_uri = self._optional_str(value)
         if not resource_uri:
             return None
         try:
-            envelope = read_shared_result(self.runtime_config, resource_uri)
+            envelope = read_shared_result(self.runtime_config, resource_uri, route_name=self.route_name)
         except SharedResultStoreError:
             return None
+        if expected:
+            self._assert_resource_kind(envelope, expected, consumer)
         if isinstance(envelope.payload, dict):
             return envelope.payload
         return None
@@ -1040,9 +1101,8 @@ class LogToolsServer(RizhiyiFastMCPServer):
         row: dict[str, Any],
         query: str,
         time_range: str,
-        index_name: str,
     ) -> dict[str, Any]:
-        links = self._generate_quick_links(row, query, time_range, index_name)
+        links = self._generate_quick_links(row, query, time_range)
         enriched = dict(row)
         enriched["_links"] = links
         return enriched
@@ -1052,7 +1112,6 @@ class LogToolsServer(RizhiyiFastMCPServer):
         row: dict[str, Any],
         query: str,
         time_range: str,
-        index_name: str,
     ) -> dict[str, str]:
         if not self._web_base_url:
             return {}
@@ -1063,9 +1122,6 @@ class LogToolsServer(RizhiyiFastMCPServer):
             "time_range": time_range,
             "searchMode": "intelligent",
         }
-        if index_name:
-            base_params["index_name"] = index_name
-
         links: dict[str, str] = {}
         for key, value in row.items():
             if value in (None, ""):

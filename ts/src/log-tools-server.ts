@@ -21,8 +21,9 @@ import { LogSearchModule } from './modules/log-search.js';
 import { StatisticsModule } from './modules/statistics.js';
 import { TrendForecastModule } from './modules/trend-forecast.js';
 import { AnomalyDetectionModule } from './modules/anomaly-detection.js';
-import { registerToolDefinitions } from './mcp-tool-helpers.js';
+import { registerToolDefinitions, resolveExecutionTimeoutSeconds } from './mcp-tool-helpers.js';
 import { buildToolSuccessResult, formatErrorPayload } from './result-formatter.js';
+import { QueryCache } from './query-cache.js';
 import {
     listSharedResults,
     SharedResultStoreError,
@@ -30,35 +31,13 @@ import {
     readSharedResult,
     saveSharedResult
 } from './shared-result-store.js';
+import { loadLogToolsInstructions } from './instructions.js';
+import { guardrailConfigFromRuntime } from './spl-guardrails.js';
 
-const SERVER_LEVEL_INSTRUCTIONS = `使用说明:
-## 核心原则：先统计，后采样
-1. 数量：时间窗口内有多少日志？
-2. 分布：涉及哪些服务/级别/错误类型？
-3. 趋势：数量在增加、稳定还是减少？
-4. 再采样：先摸清全局，再获取具体条目
-5. 若后续要创建或更新 dashboard 图表，请先调用 query_precheck，确认 query 语法、数据和字段映射都没问题。
-
-## 分析框架
-### 第一步：俯瞰全局
-- 日志总量
-- 错误率及其分布
-- 受影响最大的服务
-
-### 第二步：识别模式
-- 错误聚集（短时间内大量错误）
-- 时间规律（从 X 时间点开始）
-- 服务关联（服务 A 报错 → 服务 B 报错）
-
-### 第三步：精准采样
-- 在错误高峰处采样
-- 获取每种不同错误类型的示例
-- 与基线时段对比
-## 如需减少上下文，请优先传 fields 仅选择关键字段。
-## 若用户已明确要求“最近 N 条日志并做关联/根因分析”，优先一次 log_search_sheet 后直接复用其返回的 resource_uri，不要额外补做趋势/字段探测。
-## 遇到错误时，优先根据 suggestion 字段修正参数后自动重试一次。`;
+const SERVER_LEVEL_INSTRUCTIONS = loadLogToolsInstructions();
 
 export function createLogToolsServer(context: ServerContext): McpServer {
+    context.queryCache ||= new QueryCache();
     const httpClientConfig = createHttpClientConfig(context);
     const client = new LogEaseClient(httpClientConfig);
     const logSearchModule = new LogSearchModule(client, context.runtimeConfig.logeaseBaseURL);
@@ -96,10 +75,10 @@ server.server.registerCapabilities({
         root_cause_suggestions: async (parameters) => handleRootCauseSuggestions({ ...parameters, __tool_name: 'root_cause_suggestions' }),
         trend_forecast: async (parameters) => handleTrendForecast({ ...parameters, __tool_name: 'trend_forecast' }),
         anomaly_alert: async (parameters) => handleAnomalyAlert({ ...parameters, __tool_name: 'anomaly_alert' })
-    });
+    }, context);
 
 server.server.setRequestHandler(ListResourcesRequestSchema, async () => {
-    const resources = await listSharedResults(sharedResultStoreConfig);
+    const resources = await listSharedResults(sharedResultStoreConfig, 'log-tools');
     return {
         resources: resources.map((envelope) => ({
             uri: envelope.resource_uri,
@@ -112,7 +91,7 @@ server.server.setRequestHandler(ListResourcesRequestSchema, async () => {
 
 server.server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
     try {
-        const envelope = await readSharedResult(request.params.uri, sharedResultStoreConfig);
+        const envelope = await readSharedResult(request.params.uri, sharedResultStoreConfig, 'log-tools');
         return {
             contents: [{
                 uri: envelope.resource_uri,
@@ -144,12 +123,12 @@ async function handleLogSearchSheet(params: any) {
     const result = await logSearchModule.executeLogSearchSheet(
         params.query || "*",
         params.time_range,
-        params.index_name || "yotta",
         { page, size, limit: params.limit },
         params.fields
     );
     return formatResult(result, params);
 }
+
 
 async function handleLogReducePattern(params: any) {
     if (!params?.time_range) {
@@ -162,10 +141,34 @@ async function handleLogReducePattern(params: any) {
     const result = await logSearchModule.executeLogReducePattern(
         params.query || "*",
         params.time_range,
-        params.index_name || "yotta",
         params.pattern_options || {}
     );
     return formatResult(result, params);
+}
+
+const DEFAULT_LOG_REDUCE_DEADLINE_MS = 20000;
+const LOG_REDUCE_TIMEOUT_RESERVE_MS = 3000;
+
+/**
+ * 聚类预览是长轮询工具，必须在统一工具执行超时之前收尾。
+ * 否则外层 withTimeout 会先触发，调用方只会收到不含 sid 的
+ * SPL_EXECUTION_TIMEOUT，无法继续轮询任务。
+ */
+function resolveLogReduceDeadlineMs(requested: unknown): number {
+    const executionTimeoutSeconds = resolveExecutionTimeoutSeconds(
+        guardrailConfigFromRuntime(context.runtimeConfig),
+        {
+            routeName: context.requestMeta.routeName || 'log-tools',
+            queryCount: 1,
+            upstreamTimeoutSeconds: context.runtimeConfig.upstreamTimeoutSeconds
+        }
+    );
+    const budgetMs = Math.max(3000, executionTimeoutSeconds * 1000 - LOG_REDUCE_TIMEOUT_RESERVE_MS);
+    const requestedMs = Number(requested);
+    const deadline = Number.isFinite(requestedMs) && requestedMs > 0
+        ? requestedMs
+        : DEFAULT_LOG_REDUCE_DEADLINE_MS;
+    return Math.max(1000, Math.min(deadline, budgetMs));
 }
 
 async function handleLogReducePreview(params: any) {
@@ -173,7 +176,7 @@ async function handleLogReducePreview(params: any) {
     let sid = params?.sid;
     if (!sid && sharedResultRef) {
         try {
-            const envelope = await readSharedResult(sharedResultRef, sharedResultStoreConfig);
+            const envelope = await readSharedResult(sharedResultRef, sharedResultStoreConfig, 'log-tools');
             sid = envelope.upstream_sid || extractSidFromPayload(envelope.payload);
         } catch (error: any) {
             return buildSharedStoreError(error, '请确认 resource_uri 是否来自 log_reduce_pattern，或重新传入 sid。');
@@ -189,8 +192,9 @@ async function handleLogReducePreview(params: any) {
     }
     const result = await logSearchModule.executeLogReducePreview(
         sid,
-        params.max_retries || 10,
-        params.retry_interval || 5000
+        params.max_retries ?? 10,
+        params.retry_interval ?? 1000,
+        resolveLogReduceDeadlineMs(params.deadline_ms)
     );
 
     if (result.error || !params?.analyze_patterns) {
@@ -230,8 +234,7 @@ async function handleListFields(params: any) {
     }
     const result = await logSearchModule.executeListFields(
         params.query || "*",
-        params.time_range,
-        params.index_name || "yotta"
+        params.time_range
     );
     return formatResult(result, params);
 }
@@ -248,7 +251,6 @@ async function handleListFieldValues(params: any) {
         params.field,
         params.query || "*",
         params.time_range,
-        params.index_name || "yotta",
         params.limit || 100
     );
     return formatResult(result, params);
@@ -266,7 +268,6 @@ async function handleQueryPrecheck(params: any) {
     const result = await logSearchModule.executeQueryPrecheck({
         query: params.query,
         time_range: params.time_range || 'now-15m,now',
-        index_name: params.index_name || 'yotta',
         mode: params.mode || 'full',
         expected_fields: params.expected_fields || [],
         field_mapping: params.field_mapping || {},
@@ -287,10 +288,7 @@ async function handleDataOverview(params: any) {
     }
     const result = await statisticsModule.executeDataOverview(
         params.query || "*",
-        params.time_range,
-        params.index_name || "yotta",
-        params.metric_field,
-        params.percentiles || [50, 90, 99]
+        params.time_range
     );
     return formatResult(result, params);
 }
@@ -307,7 +305,8 @@ async function handleTrendSummary(params: any) {
 
     if (sharedResultRef) {
         try {
-            const envelope = await readSharedResult(sharedResultRef, sharedResultStoreConfig);
+            const envelope = await readSharedResult(sharedResultRef, sharedResultStoreConfig, 'log-tools');
+            assertResourceKind(envelope, ['timeseries'], 'trend_summary');
             const reusedSeries = extractTimeSeriesFromPayload(envelope.payload);
             const reusedResult = await statisticsModule.executeTrendSummaryWithData(
                 reusedSeries,
@@ -322,7 +321,6 @@ async function handleTrendSummary(params: any) {
     const result = await statisticsModule.executeTrendSummary(
         params.query || "*",
         params.time_range,
-        params.index_name || "yotta",
         params.bucket,
         params.metric_field,
         params.limit_peaks || 3
@@ -342,7 +340,8 @@ async function handleAnomalyPoints(params: any) {
 
     if (sharedResultRef) {
         try {
-            const envelope = await readSharedResult(sharedResultRef, sharedResultStoreConfig);
+            const envelope = await readSharedResult(sharedResultRef, sharedResultStoreConfig, 'log-tools');
+            assertResourceKind(envelope, ['timeseries'], 'anomaly_points');
             const reusedSeries = extractTimeSeriesFromPayload(envelope.payload);
             const reusedResult = await statisticsModule.executeAnomalyPointsWithData(
                 reusedSeries,
@@ -359,7 +358,6 @@ async function handleAnomalyPoints(params: any) {
     const result = await statisticsModule.executeAnomalyPoints(
         params.query || "*",
         params.time_range,
-        params.index_name || "yotta",
         params.bucket,
         params.metric_field,
         params.method || 'zscore',
@@ -385,9 +383,11 @@ async function handlePeriodCompare(params: any) {
         }
         try {
             const [envelopeA, envelopeB] = await Promise.all([
-                readSharedResult(sharedResultRefA, sharedResultStoreConfig),
-                readSharedResult(sharedResultRefB, sharedResultStoreConfig)
+                readSharedResult(sharedResultRefA, sharedResultStoreConfig, 'log-tools'),
+                readSharedResult(sharedResultRefB, sharedResultStoreConfig, 'log-tools')
             ]);
+            assertResourceKind(envelopeA, ['timeseries'], 'period_compare');
+            assertResourceKind(envelopeB, ['timeseries'], 'period_compare');
             previousTimeSeriesA = { series: extractTimeSeriesFromPayload(envelopeA.payload) };
             previousTimeSeriesB = { series: extractTimeSeriesFromPayload(envelopeB.payload) };
         } catch (error: any) {
@@ -438,8 +438,7 @@ async function handlePeriodCompare(params: any) {
                 topk: params.topk || 10,
                 query: params.query || "*",
                 time_range_a: params.time_range_a,
-                time_range_b: params.time_range_b,
-                index_name: params.index_name || "yotta"
+                time_range_b: params.time_range_b
             }
         );
         return formatResult(result, params);
@@ -458,7 +457,6 @@ async function handlePeriodCompare(params: any) {
         query: params.query || "*",
         time_range_a: params.time_range_a,
         time_range_b: params.time_range_b,
-        index_name: params.index_name || "yotta",
         bucket: params.bucket,
         compare_fields: params.compare_fields || [],
         topk: params.topk || 10,
@@ -480,7 +478,8 @@ async function handleCorrelationAnalysis(params: any) {
     const sharedResultRef = getSharedResultReference(params, ['resource_uri']);
     if (sharedResultRef) {
         try {
-            const envelope = await readSharedResult(sharedResultRef, sharedResultStoreConfig);
+            const envelope = await readSharedResult(sharedResultRef, sharedResultStoreConfig, 'log-tools');
+            assertResourceKind(envelope, ['rows'], 'correlation_analysis');
             inputRows = extractRowsFromPayload(envelope.payload);
         } catch (error: any) {
             return buildSharedStoreError(error, '请确认 resource_uri 有效，或改为直接传 query/time_range 重新分析。');
@@ -490,7 +489,6 @@ async function handleCorrelationAnalysis(params: any) {
     const result = await anomalyDetectionModule.executeCorrelationAnalysis({
         query: params.query || "*",
         time_range: params.time_range,
-        index_name: params.index_name || "yotta",
         fields: params.fields || [],
         mode: params.mode || 'auto',
         bucket: params.bucket,
@@ -509,7 +507,8 @@ async function handleRootCauseSuggestions(params: any) {
     const sharedResultRef = getSharedResultReference(params, ['resource_uri']);
     if (sharedResultRef) {
         try {
-            const envelope = await readSharedResult(sharedResultRef, sharedResultStoreConfig);
+            const envelope = await readSharedResult(sharedResultRef, sharedResultStoreConfig, 'log-tools');
+            assertResourceKind(envelope, ['rows'], 'root_cause_suggestions');
             inputRows = extractRowsFromPayload(envelope.payload);
         } catch (error: any) {
             return buildSharedStoreError(error, '请确认 resource_uri 有效，或改为直接传异常窗口参数重新分析。');
@@ -520,7 +519,6 @@ async function handleRootCauseSuggestions(params: any) {
         query: params.query || "*",
         anomaly_window: params.anomaly_window,
         baseline_window: params.baseline_window,
-        index_name: params.index_name || "yotta",
         candidate_fields: params.candidate_fields || [],
         significance_threshold: params.significance_threshold ?? 0.1,
         topk: params.topk ?? 5,
@@ -529,6 +527,7 @@ async function handleRootCauseSuggestions(params: any) {
         slice_max_depth: params.slice_max_depth ?? 2,
         min_slice_support: params.min_slice_support ?? 0.05,
         min_slice_lift: params.min_slice_lift ?? 2,
+        max_candidates: params.max_candidates ?? 6,
         input_rows: inputRows
     });
     return formatResult(result, params);
@@ -546,7 +545,8 @@ async function handleTrendForecast(params: any) {
 
     if (sharedResultRef) {
         try {
-            const envelope = await readSharedResult(sharedResultRef, sharedResultStoreConfig);
+            const envelope = await readSharedResult(sharedResultRef, sharedResultStoreConfig, 'log-tools');
+            assertResourceKind(envelope, ['timeseries'], 'trend_forecast');
             const reusedSeries = extractTimeSeriesFromPayload(envelope.payload);
             const reusedResult = await trendForecastModule.executeTrendForecastWithData({
                 time_series: reusedSeries,
@@ -565,7 +565,6 @@ async function handleTrendForecast(params: any) {
     const result = await trendForecastModule.executeTrendForecast({
         query: params.query || "*",
         time_range: params.time_range,
-        index_name: params.index_name || "yotta",
         bucket: params.bucket,
         horizon: params.horizon || 12,
         method: params.method || 'linear_regression',
@@ -589,7 +588,8 @@ async function handleAnomalyAlert(params: any) {
 
     if (sharedResultRef) {
         try {
-            const envelope = await readSharedResult(sharedResultRef, sharedResultStoreConfig);
+            const envelope = await readSharedResult(sharedResultRef, sharedResultStoreConfig, 'log-tools');
+            assertResourceKind(envelope, ['timeseries'], 'anomaly_alert');
             const reusedSeries = extractTimeSeriesFromPayload(envelope.payload);
             const reusedResult = await trendForecastModule.executeAnomalyAlertWithData({
                 time_series: reusedSeries,
@@ -608,7 +608,6 @@ async function handleAnomalyAlert(params: any) {
     const result = await trendForecastModule.executeAnomalyAlert({
         query: params.query || "*",
         time_range: params.time_range,
-        index_name: params.index_name || "yotta",
         bucket: params.bucket,
         method: params.method || 'prediction_band',
         threshold: params.threshold || 3.0,
@@ -651,9 +650,9 @@ async function formatResult(result: any, params: any = {}): Promise<any> {
                 summary: buildSharedResultSummary(toolName, payload),
                 sourceQuery: params.query,
                 timeRange: resolvePrimaryTimeRange(params),
-                indexName: params.index_name,
                 upstreamSid: extractSidFromPayload(payload),
-                ttlSeconds: Number(params.result_ttl_seconds)
+                ttlSeconds: Number(params.result_ttl_seconds),
+                guardrailConfig: context.runtimeConfig.guardrails
             }, sharedResultStoreConfig);
 
             return formatImmediateSuccess(buildSharedResourceResponse(envelope), {
@@ -708,6 +707,8 @@ function buildSharedResourceResponse(envelope: SharedResultEnvelope): Record<str
         resource_mime_type: envelope.resource_mime_type,
         tool_name: envelope.tool_name,
         result_kind: envelope.result_kind,
+        source_query: envelope.source_query,
+        time_range: envelope.time_range,
         created_at: envelope.created_at,
         expires_at: envelope.expires_at,
         payload_bytes: envelope.payload_bytes,
@@ -906,6 +907,12 @@ function extractTimeSeriesFromPayload(payload: any): Array<Record<string, any>> 
     return [];
 }
 
+function assertResourceKind(envelope: SharedResultEnvelope, expected: SharedResultKind[], consumer: string): void {
+    if (expected.includes(envelope.result_kind)) return;
+    const allowed = expected.join(' / ');
+    throw new Error(`resource_uri 的类型是 ${envelope.result_kind}（${envelope.tool_name}），${consumer} 需要 ${allowed}。建议：改用对应分析工具产出的 resource_uri。`);
+}
+
 function buildSharedResultReadResponse(
     envelope: SharedResultEnvelope,
     options: {
@@ -929,7 +936,6 @@ function buildSharedResultReadResponse(
         upstream_sid: envelope.upstream_sid,
         source_query: envelope.source_query,
         time_range: envelope.time_range,
-        index_name: envelope.index_name,
         summary: envelope.summary
     };
 
@@ -1033,6 +1039,9 @@ function buildSharedStoreError(error: any, suggestion: string): any {
     if (error instanceof SharedResultStoreError) {
         return buildToolError(error.code, error.message, getSharedStoreSuggestion(error, suggestion));
     }
+    if (error instanceof Error && error.message.includes('resource_uri 的类型是')) {
+        return buildToolError('RESOURCE_KIND_MISMATCH', error.message, suggestion);
+    }
     return buildToolError(
         'SHARED_RESULT_ERROR',
         error?.message || '共享结果处理失败。',
@@ -1106,7 +1115,7 @@ function buildToolError(errorCode: string, message: string, suggestion: string):
 }
 
 async function startServer(): Promise<void> {
-    const server = createLogToolsServer(createServerContextForStdio());
+    const server = createLogToolsServer(createServerContextForStdio(process.env, 'log-tools'));
     const transport = new StdioServerTransport();
     await server.connect(transport);
     console.error('LogEase MCP 服务器已启动');
