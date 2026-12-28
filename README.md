@@ -29,7 +29,7 @@
 | | TypeScript（推荐） | Python |
 | --- | --- | --- |
 | 支持模式 | stdio + HTTP | 仅 HTTP |
-| 要求 | Node.js ≥ 18 | Python ≥ 3.10 |
+| 要求 | Node.js ≥ 22.12.0 | Python ≥ 3.10 |
 
 请根据你偏好的语言和运行模式，选择以下其中一个章节，从头到尾跟着走即可：
 
@@ -42,9 +42,11 @@
 
 ### 第 1 步：安装
 
+从 0.4.1 起，TypeScript 版依赖的 `@hono/node-server` 2.2.0 要求 **Node.js ≥ 22.12.0**。升级前请用 `node --version` 检查构建环境和实际启动 MCP 服务的环境，包括 stdio 客户端使用的 Node.js。重新安装依赖并构建后，请重启服务。
+
 ```bash
 cd ts
-npm install
+npm ci
 npm run build     # 构建产物到 ts/dist/，必须先执行
 ```
 

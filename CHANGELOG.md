@@ -2,8 +2,23 @@
 
 ## Unreleased
 
+## 0.4.1
+
+> **升级提示**　TypeScript 版的最低运行环境从 Node.js 18 提升至 **22.12.0**，适用于 stdio 和 HTTP 两种模式。请先升级构建和运行环境，在 `ts/` 目录执行 `npm ci` 和 `npm run build`，再重启服务。Python 版仍要求 Python 3.10 或更高版本。
+
+### Security
+
+- 更新 TypeScript 依赖及锁文件，覆盖本次 Dependabot 报告的 17 个 npm 包、109 条告警。锁定 MCP SDK 1.32.3、Axios 1.23.0、Zod 4.6.7 和 js-yaml 4.3.3。三条严重告警涉及的间接依赖分别升级至 `form-data` 4.0.7、`cross-spawn` 7.1.2 和 `proxy-addr` 2.0.8。
+- 移除未使用的 `mcp-sequentialthinking-tools`，同时移除它固定引入的 MCP SDK 1.1.1。
+- TypeScript 和 Python 扩展 SPL 护栏默认拒绝的命令清单。生成 OpenAPI 工具目录时跳过标记为 `x-internal` 的接口。
+
+### Added
+
+- Python HTTP 网关提供 OAuth 受保护资源元数据，方便客户端发现外部授权服务器。网关支持 Bearer 令牌校验和令牌交换，并在会话复用时检查令牌有效期。TypeScript 版支持向上游转发 Bearer 令牌。
+
 ### Changed
 
+- TypeScript 版升级到 Zod 4，保留工具输入定义中的 `additionalProperties: false` 和原有的未知字段过滤行为。整数参数的定义会明确标出 JavaScript 安全整数范围。
 - 工具注解修正并与 Python 端对齐：
   - `data_overview` 补回只读：`data_` 前缀被移出只读集合后，该工具落入默认分支被标成 `readOnlyHint: false`，客户端会对最基础的概览查询要求确认。
   - 写入工具按「破坏性 / 增量」拆分：`delete_*` / `remove_*` / `replace_*` / `update_*` 标 `destructiveHint: true` 且幂等；`create_*` / `add_*` / `clone_*` 改为 `destructiveHint: false`、`idempotentHint: false`（按 MCP 规范属 additive updates），不再对新建类操作弹破坏性确认。

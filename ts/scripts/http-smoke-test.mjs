@@ -119,6 +119,11 @@ async function assertToolsList(serverName, expectedMinimum) {
     if (toolCount < expectedMinimum) {
         throw new Error(`${serverName} tools/list 数量异常: ${toolCount}`);
     }
+    for (const tool of response.json.result.tools) {
+        if (tool.inputSchema?.additionalProperties !== false) {
+            throw new Error(`${serverName}/${tool.name} 输入 Schema 缺少 additionalProperties: false`);
+        }
+    }
 
     await deleteSession(serverName, sessionId);
 }

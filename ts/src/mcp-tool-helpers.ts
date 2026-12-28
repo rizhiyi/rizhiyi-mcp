@@ -166,7 +166,9 @@ export function registerToolDefinitions(
             tool.name,
             {
                 description: tool.description,
-                inputSchema: jsonSchemaObjectToZodShape(tool.inputSchema as JsonSchema),
+                // Zod 4 的输入 Schema 默认省略 additionalProperties。保留原有工具声明和运行时过滤未知字段的行为。
+                inputSchema: z.object(jsonSchemaObjectToZodShape(tool.inputSchema as JsonSchema))
+                    .meta({ additionalProperties: false }),
                 annotations: {
                     ...deriveToolAnnotations(tool.name),
                     ...(annotationsByName[tool.name] || {})
