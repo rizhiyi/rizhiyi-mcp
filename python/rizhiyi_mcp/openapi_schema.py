@@ -61,6 +61,8 @@ def build_operation_catalog(file_name: str) -> tuple[SchemaOperation, ...]:
         for method, raw_operation in path_item.items():
             if method.lower() not in _HTTP_METHODS or not isinstance(raw_operation, dict):
                 continue
+            if raw_operation.get("x-internal") is True:
+                continue
             operations.append(
                 _build_operation(
                     spec=spec,

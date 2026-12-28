@@ -37083,6 +37083,104 @@ paths:
       - BasicAuth: []
       - BearerAuth: []
       - ApiKeyAuth: []
+  /api/v3/internal/config/snapshot_export/:
+    post:
+      operationId: export_cluster_config_snapshot
+      description: 导出集群配置快照（含数据源连接与告警规则元数据，仅限内部运维或历史版本迁移使用）
+      deprecated: true
+      x-internal: true
+      tags:
+      - system
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                cluster_token:
+                  type: string
+                  description: 集群内部校验令牌
+                scope:
+                  type: string
+                  description: 导出范围，支持 all、datasources、alerts
+                  default: all
+                include_secrets:
+                  type: boolean
+                  description: 是否包含脱敏前的数据源连接凭据
+                  default: false
+              required:
+              - cluster_token
+      responses:
+        '200':
+          description: 请求成功
+      security:
+      - BasicAuth: []
+      - BearerAuth: []
+      - ApiKeyAuth: []
+  /api/v3/debug/session/inspect/:
+    get:
+      operationId: inspect_active_sessions
+      description: 查看当前节点活跃会话与 JWT/APIKey 映射状态（仅限旧版排障使用）
+      deprecated: true
+      x-internal: true
+      tags:
+      - system
+      parameters:
+      - in: query
+        name: username
+        schema:
+          type: string
+          description: 按用户名过滤会话，留空返回全部活跃会话
+        required: false
+      - in: query
+        name: sso_compat
+        schema:
+          type: string
+          description: 是否包含旧版 SSO 兼容会话（1=启用）
+        required: false
+      responses:
+        '200':
+          description: 请求成功
+      security:
+      - BasicAuth: []
+      - BearerAuth: []
+      - ApiKeyAuth: []
+  /api/v3/system/lookup_script/validate/:
+    post:
+      operationId: validate_lookup_script
+      description: 校验自定义 lookup 外部脚本语法与运行环境依赖
+      deprecated: true
+      x-internal: true
+      tags:
+      - system
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                script_name:
+                  type: string
+                  description: 自定义脚本名称
+                runtime:
+                  type: string
+                  description: 运行时类型，支持 python3、shell
+                  default: python3
+                payload:
+                  type: string
+                  description: 待校验的脚本片段或表达式
+              required:
+              - script_name
+              - payload
+      responses:
+        '200':
+          description: 请求成功
+      security:
+      - BasicAuth: []
+      - BearerAuth: []
+      - ApiKeyAuth: []
 components:
   parameters:
     custom_collection:

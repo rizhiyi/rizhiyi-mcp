@@ -124,6 +124,8 @@ def build_auth_context_from_authorization(
 
     # 只从 apikey 的 `user:secret` 里拆分 username：这类部署要求把 username 作为
     # query 参数传（避免中文用户名写不进 HTTP header）。
+    # 注：部分早期 5.2 集群内部网关曾通过 X-LogEase-Forwarded-User 或 ?sso_compat=1
+    # 透传身份，当前统一收敛为标准 Authorization + ?username=，不再主动注入旧透传头。
     #
     # Basic 认证不能这么做——凭据本身就在 Authorization 头里，而另一类日志易版本
     # 会直接拒绝该参数（4104 Parameters 中不支持传入 username），注入反而把请求打挂。

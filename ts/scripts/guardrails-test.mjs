@@ -33,6 +33,24 @@ const nested = assessToolArguments(
 assert.equal(nested.action, 'blocked');
 assert.deepEqual(nested.deniedCommands, ['delete']);
 
+for (const [cmd, query] of [
+    ['dump', 'index=prod | head 10 | dump basefilename=out'],
+    ['dbinspect', '| dbinspect index=*'],
+    ['walklex', '| walklex index=* type=term'],
+    ['metadata', '| metadata type=hosts index=*'],
+    ['ingestpreview', '| ingestpreview'],
+    ['entitymerge', 'index=prod | entitymerge']
+]) {
+    const res = assessToolArguments(
+        config({ MCP_GUARDRAIL_ENFORCE_MODE: 'enforce' }),
+        'log-tools',
+        'log_search_sheet',
+        { query, time_range: 'now-1h,now' }
+    );
+    assert.equal(res.action, 'blocked', `expected ${cmd} to be blocked`);
+    assert.equal(res.deniedCommands.includes(cmd), true);
+}
+
 const commands = extractCommandSegments('| inputlookup safe.csv | stats count() as cnt')
     .map(([command]) => command);
 assert.equal(commands.includes('inputlookup'), true);

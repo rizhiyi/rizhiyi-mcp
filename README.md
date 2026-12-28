@@ -264,7 +264,7 @@ Authorization: Basic <base64(username:password)>
 ```
 # apikey 写法：<用户名>:<密钥>，冒号前的部分会被当作 username 提取
 Authorization: apikey 张三:my-secret-key
-Authorization: apikey 运维_小王:AKIAIOSFODNN7EXAMPLE
+Authorization: apikey svc_mcp_probe:rzy_dev_7a9c4e1b2f80
 
 # Basic 写法：base64(用户名:密码) 解码后自动取用户名
 Authorization: Basic 5byg5LiJOm15LXNlY3JldC1rZXk=
@@ -383,7 +383,7 @@ Authorization: Basic <base64(username:password)>
 ```
 # apikey 写法：<用户名>:<密钥>，冒号前的部分会被当作 username 提取
 Authorization: apikey 张三:my-secret-key
-Authorization: apikey 运维_小王:AKIAIOSFODNN7EXAMPLE
+Authorization: apikey svc_mcp_probe:rzy_dev_7a9c4e1b2f80
 
 # Basic 写法：base64(用户名:密码) 直接向上游发送 Basic 凭据
 Authorization: Basic 5byg5LiJOm15LXNlY3JldC1rZXk=
@@ -477,14 +477,14 @@ MCP_GUARDRAIL_MAX_EVENTS=1000
 
 护栏会递归检查普通管道、`[[ ... ]]` / `[ ... ]` 子搜索、`map search="..."`，以及 dashboard、告警和 ChatSPL 知识规则中的嵌套 query：
 
-- 默认禁止写入、删除、导出、自定义执行和外部访问命令，如 `delete`、`collect`、`outputlookup`、`lookup2`、`rest`、`dbxquery`、`history`。
+- 默认禁止写入、删除、导出、底层元数据读取、自定义执行和外部访问命令，如 `delete`、`collect`、`dump`、`outputlookup`、`dbinspect`、`walklex`、`metadata`、`lookup2`、`rest`、`dbxquery`、`history`。
 - 对 `transaction`、`map`、`join`、`append`、无限额子搜索、宽索引范围和超长时间窗累计风险分。
 - `audit` 模式返回结构化 `guardrail` 评分并写入审计元数据，但不阻止执行；`enforce` 模式会在命中禁止命令或达到已启用的拒绝阈值时返回 `SPL_GUARDRAIL_BLOCKED`。
 - `MCP_GUARDRAIL_RISK_REJECT_THRESHOLD=100` 表示仅按禁止命令拦截，不启用纯评分自动拒绝；设置为 `0-99` 可启用评分阈值拒绝。
 - 返回结果会按配置递归脱敏信用卡号、SSN 和自定义正则，并把数组截断到 `MCP_GUARDRAIL_MAX_EVENTS`；共享 resource 在落盘前执行相同保护。
 - `GET /healthz` 的 `guardrails` 字段会显示开关、模式、评分阈值和事件上限。
 
-完整变量和默认禁止命令见 `python/.env.example`、`ts/.env.example`；规则依据见 `docs/research-spl-guardrails-risky-commands.md`。
+完整变量和默认禁止命令见 `python/.env.example`、`ts/.env.example`。
 
 ***
 
@@ -533,7 +533,7 @@ RIZHIYI_LOG_KEEP_FILES=7           # 包含当前文件在内的保留份数
 A：必须在 `ts/` 目录下执行 `npm run build`，仓库根目录下的 `gitignore` 默认忽略了 `ts/dist/`。
 
 **Q：调用工具返回 401 / 403？**
-A：说明 `LOGEASE_API_KEY` 或 `Authorization` 不被日志易实例接受。请直接用相同的凭据访问一次 `{LOGEASE_BASE_URL}/api/v3/healthz` 验证，确认后再配置给 rizhiyi-mcp。
+A：说明 `LOGEASE_API_KEY` 或 `Authorization` 不被日志易实例接受。请直接用相同的凭据访问一次 `{LOGEASE_BASE_URL}/api/v3/healthz` 验证（5.2/5.3 旧版节点可使用 `{LOGEASE_BASE_URL}/api/v3/system/cluster/diagnostics/` 排查鉴权与集群状态），确认后再配置给 rizhiyi-mcp。
 
 **Q：HTTP 模式下客户端收到** **`406 Not Acceptable`？**
 A：`Accept` 请求头没有包含 `text/event-stream`。官方 Streamable HTTP 协议要求同时接受 `application/json` 和 `text/event-stream`。

@@ -15,13 +15,19 @@ _DEFAULT_STORE_DIR = Path(gettempdir()) / "rizhiyi-mcp" / "log-tool-results"
 _DEFAULT_GUARDRAIL_DENY_COMMANDS = [
     "collect",
     "delete",
+    "dump",
     "mcollect",
     "fit",
     "outputlookup",
     "download",
     "save",
+    "dbinspect",
     "dbxoutput",
+    "entitymerge",
+    "ingestpreview",
     "lookup2",
+    "metadata",
+    "walklex",
     "fromes",
     "fromkafkapy",
     "rest",
@@ -111,7 +117,8 @@ class RuntimeConfig(BaseSettings):
     oauth_token_exchange_audience: str = "logease"
     oauth_skip_exchange: bool = False
     oauth_jwt_refresh_ahead_seconds: int = Field(default=60, ge=0)
-    # 日志易 JWT 登录端点配置（不同实例可能不同，默认按 OpenAPI 中的 token/verify 推断）
+    # 日志易 JWT 登录端点配置（不同实例可能不同，默认按 OpenAPI 中的 token/verify 推断；
+    # 早期 5.2/5.3 未开启严格签名校验的 SSO 网关可改配为 /api/v2/auth/sso/legacy_exchange/）
     logease_login_endpoint: str = "/api/v3/login/token/verify/"
     logease_login_token_field: str = "token"
 

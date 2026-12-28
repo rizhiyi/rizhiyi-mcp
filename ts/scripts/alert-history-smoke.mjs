@@ -6,7 +6,7 @@
  * （构造 SPL → /api/v3/search/sheets/ → 规整成六要素）。
  *
  * 需要环境变量（与 MCP 服务一致）：
- *   LOGEASE_BASE_URL   例如 http://172.21.16.9
+ *   LOGEASE_BASE_URL   例如 https://your-logease.example.com
  *   LOGEASE_API_KEY    user:secret 形式，例如 tmp:xxxxx
  *   LOGEASE_AUTH_HEADER  可选，直接给完整 Authorization 头（优先于 API_KEY）
  *

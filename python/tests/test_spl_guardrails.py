@@ -43,6 +43,26 @@ def test_nested_delete_is_detected_and_blocked_in_enforce_mode() -> None:
     assert "delete" in assessment.commands
 
 
+def test_extended_export_and_metadata_commands_are_blocked_in_enforce_mode() -> None:
+    cfg = _config(mcp_guardrail_enforce_mode="enforce")
+    for cmd, query in [
+        ("dump", "index=prod | head 10 | dump basefilename=out"),
+        ("dbinspect", "| dbinspect index=*"),
+        ("walklex", "| walklex index=* type=term"),
+        ("metadata", "| metadata type=hosts index=*"),
+        ("ingestpreview", "| ingestpreview"),
+        ("entitymerge", "index=prod | entitymerge"),
+    ]:
+        assessment = assess_tool_arguments(
+            cfg,
+            route_name="log-tools",
+            tool_name="log_search_sheet",
+            arguments={"query": query, "time_range": "now-1h,now"},
+        )
+        assert assessment.action == "blocked", f"expected {cmd} to be blocked"
+        assert cmd in assessment.denied_commands
+
+
 def test_command_matching_does_not_confuse_inputlookup_with_outputlookup() -> None:
     commands = [
         command

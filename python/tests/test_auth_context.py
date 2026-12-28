@@ -3,9 +3,8 @@
 回归点：`username` 只应在 **apikey** 场景被注入 query params（那类日志易部署要求
 把 username 作为参数传，避免中文用户名写不进 HTTP header）。
 
-**Basic** 认证必须保持干净：凭据已在 Authorization 头里，而另一类日志易版本
-（实测 192.168.43.196）会直接拒绝该参数——
-`4104 Parameters 中不支持传入 username`——注入反而把请求打挂。
+**Basic** 认证通过 Authorization 头传递凭据。部分日志易版本会拒绝额外的
+`username` 查询参数，返回 `4104 Parameters 中不支持传入 username`。
 """
 
 import base64

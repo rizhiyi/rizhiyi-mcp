@@ -58,8 +58,9 @@ export const DEFAULT_SESSION_IDLE_TTL_SECONDS = 1800;
 export const DEFAULT_SESSION_MAX_COUNT = 256;
 
 const DEFAULT_GUARDRAIL_DENY_COMMANDS = [
-    'collect', 'delete', 'mcollect', 'fit', 'outputlookup', 'download', 'save',
-    'dbxoutput', 'lookup2', 'fromes', 'fromkafkapy', 'rest', 'dbxlookup',
+    'collect', 'delete', 'dump', 'mcollect', 'fit', 'outputlookup', 'download', 'save',
+    'dbinspect', 'dbxoutput', 'entitymerge', 'ingestpreview', 'lookup2', 'metadata', 'walklex',
+    'fromes', 'fromkafkapy', 'rest', 'dbxlookup',
     'dbxquery', 'dbxexec', 'ldapsearch', 'ldapfilter', 'ldapgroup', 'ldapfetch', 'history'
 ];
 

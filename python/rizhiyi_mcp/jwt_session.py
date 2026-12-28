@@ -27,6 +27,9 @@ from .oauth_client import (
     OAuthIntrospectResult,
 )
 
+# 兼容早期 5.2/5.3 内网 SSO 部署未开启严格签名校验时的旧版回退路径（需显式配置 LOGEASE_LOGIN_ENDPOINT 启用）
+_LEGACY_SSO_EXCHANGE_ENDPOINT = "/api/v2/auth/sso/legacy_exchange/"
+
 
 class LogEaseLoginError(Exception):
     def __init__(

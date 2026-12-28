@@ -7,16 +7,16 @@ const NON_EXECUTING_QUERY_TOOLS = new Set(['alert/list_alerts']);
 const QUERY_KEYS = new Set(['query', 'spl', 'spl_query', 'splQuery', 'extend_query', 'extendQuery']);
 const TIME_KEYS = ['time_range', 'timeRange', 'timerange'];
 const KNOWN_COMMANDS = new Set([
-    'append', 'appendcols', 'collect', 'dbxexec', 'dbxlookup', 'dbxoutput', 'dbxquery',
-    'delete', 'download', 'fit', 'foreach', 'fromes', 'fromkafkapy', 'history',
-    'inputlookup', 'join', 'ldapfetch', 'ldapfilter', 'ldapgroup', 'ldapsearch',
-    'loadjob', 'lookup2', 'map', 'mcollect', 'multireport', 'multisearch',
-    'outputlookup', 'partition', 'rest', 'save', 'search', 'transaction', 'union'
+    'append', 'appendcols', 'collect', 'dbinspect', 'dbxexec', 'dbxlookup', 'dbxoutput', 'dbxquery',
+    'delete', 'download', 'dump', 'entitymerge', 'fit', 'foreach', 'fromes', 'fromkafkapy', 'history',
+    'ingestpreview', 'inputlookup', 'join', 'ldapfetch', 'ldapfilter', 'ldapgroup', 'ldapsearch',
+    'loadjob', 'lookup2', 'map', 'mcollect', 'metadata', 'multireport', 'multisearch',
+    'outputlookup', 'partition', 'rest', 'save', 'search', 'transaction', 'union', 'walklex'
 ]);
 const SOURCE_GENERATING_COMMANDS = new Set([
-    'dbxlookup', 'dbxquery', 'fromes', 'fromkafkapy', 'history', 'inputlookup',
-    'ldapfetch', 'ldapfilter', 'ldapgroup', 'ldapsearch', 'loadjob', 'rest',
-    'search', 'union', 'multisearch', 'multireport'
+    'dbinspect', 'dbxlookup', 'dbxquery', 'fromes', 'fromkafkapy', 'history', 'ingestpreview', 'inputlookup',
+    'ldapfetch', 'ldapfilter', 'ldapgroup', 'ldapsearch', 'loadjob', 'metadata', 'rest',
+    'search', 'union', 'multisearch', 'multireport', 'walklex'
 ]);
 const EXPENSIVE_COMMANDS = new Set(['transaction', 'map', 'join']);
 const NESTED_COMMANDS = new Set(['union', 'multisearch', 'multireport', 'partition', 'foreach']);
