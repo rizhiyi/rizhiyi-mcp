@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.4.2
+
+### Security
+
+- Python HTTP 网关关闭 FastAPI 自动生成的 `/openapi.json`、`/docs` 和 `/redoc`，减少公开的接口元信息；MCP 路由、健康检查和 OAuth discovery 不受影响。
+
 ## 0.4.1
 
 > **升级提示**　TypeScript 版的最低运行环境从 Node.js 18 提升至 **22.12.0**，适用于 stdio 和 HTTP 两种模式。请先升级构建和运行环境，在 `ts/` 目录执行 `npm ci` 和 `npm run build`，再重启服务。Python 版仍要求 Python 3.10 或更高版本。

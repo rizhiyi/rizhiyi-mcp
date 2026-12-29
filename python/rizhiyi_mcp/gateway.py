@@ -479,7 +479,14 @@ def create_http_app(runtime_config: RuntimeConfig | None = None) -> FastAPI:
                 with suppress(asyncio.CancelledError):
                     await gc_task
 
-    app = FastAPI(title="rizhiyi-mcp-python", version="0.4.1", lifespan=lifespan)
+    app = FastAPI(
+        title="rizhiyi-mcp-python",
+        version="0.4.2",
+        lifespan=lifespan,
+        openapi_url=None,
+        docs_url=None,
+        redoc_url=None,
+    )
     app.router.redirect_slashes = False
 
     for route_name, factory in server_registry.items():

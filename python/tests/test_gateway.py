@@ -27,6 +27,12 @@ class GatewayTestCase(HttpGatewayTestCase):
         self.assertTrue(body["ok"])
         self.assertIn("log-tools", body["registered_servers"])
 
+    def test_fastapi_documentation_endpoints_are_disabled(self) -> None:
+        for path in ("/openapi.json", "/docs", "/redoc"):
+            with self.subTest(path=path):
+                response = self.client.get(path)
+                self.assertEqual(response.status_code, 404)
+
     def test_initialize_requires_auth(self) -> None:
         response = self.client.post(
             "/mcp/log-tools",
